@@ -1,0 +1,12 @@
+streamlit
+
+pypdf
+python-dotenv
+
+reportlab
+pandas
+
+groq>=0.11
+mistralai>=1.0
+google-genai>=1.0
+
