@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   ClipboardCheck,
   LayoutDashboard,
+  Loader2,
+  LogOut,
   Menu,
   Settings,
   Sparkles,
@@ -26,6 +28,12 @@ interface SidebarProps {
   backendOnline: boolean | null;
   mobileOpen: boolean;
   onToggleMobile: (open: boolean) => void;
+  user?: {
+    fullName: string;
+    email: string;
+  };
+  onLogout?: () => void;
+  isLoggingOut?: boolean;
 }
 
 const NAV_ITEMS: {
@@ -47,6 +55,9 @@ export default function Sidebar({
   backendOnline,
   mobileOpen,
   onToggleMobile,
+  user,
+  onLogout,
+  isLoggingOut = false,
 }: SidebarProps) {
   const handleNavClick = (tab: NavTab) => {
     onSelectTab(tab);
@@ -119,7 +130,7 @@ export default function Sidebar({
         </nav>
       </div>
 
-      <div className="border-t border-slate-800 p-4">
+      <div className="space-y-3 border-t border-slate-800 p-4">
         <div className="rounded-xl bg-slate-800/70 p-3">
           <div className="flex items-center gap-2 text-xs font-medium">
             {backendOnline === true ? (
@@ -140,6 +151,35 @@ export default function Sidebar({
             Gemini, Groq &amp; Mistral fallback
           </p>
         </div>
+
+        {user && (
+          <div className="rounded-xl bg-slate-800/50 p-3">
+            <p className="truncate text-xs font-semibold text-white">
+              {user.fullName}
+            </p>
+            <p className="truncate text-[11px] text-slate-400">{user.email}</p>
+            {onLogout && (
+              <button
+                type="button"
+                onClick={onLogout}
+                disabled={isLoggingOut}
+                className="mt-2.5 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-slate-700 hover:text-white disabled:opacity-60"
+              >
+                {isLoggingOut ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Signing out...
+                  </>
+                ) : (
+                  <>
+                    <LogOut className="h-3.5 w-3.5" />
+                    Sign out
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
