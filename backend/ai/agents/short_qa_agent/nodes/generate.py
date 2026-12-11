@@ -3,7 +3,7 @@
 from typing import Any
 
 from backend.ai.agents.short_qa_agent.state import ShortQAState
-from backend.ai.llm_client import generate_response
+from backend.ai.llm_client import generate_response, generate_response_with_callback, stream_was_cancelled
 from backend.utils import MAX_LECTURE_CHARS, logger, normalize_difficulty
 
 SHORT_QA_PROMPT_TEMPLATE = """
@@ -56,7 +56,18 @@ def generate_short_qa_node(state: ShortQAState) -> dict[str, Any]:
     )
 
     logger.info("Two-Mark Q&A Agent started (difficulty=%s).", level)
-    raw_response, error, provider = generate_response(prompt, max_tokens=2000)
+    stream_callback = state.get("stream_callback")
+    if stream_callback and stream_was_cancelled(stream_callback):
+        return {"raw_response": None, "short_qa_data": None, "short_qa_error": "Generation was stopped."}
+    if stream_callback:
+        stream_callback({"type": "agent_start", "agent": "Short-answer questions"})
+        raw_response, error, provider = generate_response_with_callback(
+            prompt,
+            2000,
+            lambda event: stream_callback({**event, "agent": "Short-answer questions"}),
+        )
+    else:
+        raw_response, error, provider = generate_response(prompt, max_tokens=2000)
 
     if error or not raw_response:
         logger.error("Two-Mark Q&A Agent provider failure: %s", error)

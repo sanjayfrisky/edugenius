@@ -45,6 +45,7 @@ class StudyPack(BaseModel):
 class GenerateStudyPackRequest(BaseModel):
     lecture_text: str = Field(..., min_length=1)
     difficulty: DifficultyLevel = "Beginner"
+    stream: bool = False
 
 
 class GenerateStudyPackResponse(BaseModel):

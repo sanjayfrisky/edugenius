@@ -1,9 +1,15 @@
 # Environment variables
 .env
+.env.*
 .env.local
 .env*.local
+*.env
+*.env.*
 !.env.example
 !.env.local.example
+!.env.*.example
+!*.env.example
+!*.env.*.example
 
 # Python
 __pycache__/
@@ -23,6 +29,19 @@ frontend/node_modules/
 frontend/.next/
 frontend/out/
 *.tsbuildinfo
+frontend/.pnp
+frontend/.pnp.*
+frontend/.yarn/*
+!frontend/.yarn/patches
+!frontend/.yarn/plugins
+!frontend/.yarn/releases
+!frontend/.yarn/versions
+frontend/coverage/
+frontend/build/
+frontend/*.pem
+frontend/**/*.pem
+frontend/.vercel/
+frontend/next-env.d.ts
 
 # Generated outputs & logs
 outputs/*

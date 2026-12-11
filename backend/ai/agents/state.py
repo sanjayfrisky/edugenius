@@ -18,3 +18,4 @@ class SupervisorState(TypedDict, total=False):
     study_pack: dict[str, Any] | None
     agent_providers: dict[str, str] | None
     error: str | None
+    stream_callback: Any

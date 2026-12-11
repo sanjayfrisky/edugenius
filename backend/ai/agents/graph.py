@@ -47,12 +47,14 @@ supervisor_graph = build_supervisor_graph()
 def coordinate_study_pack(
     lecture_text: str,
     difficulty: str = "Beginner",
+    stream_callback=None,
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, str] | None]:
     """Invoke the Supervisor LangGraph to produce a complete study pack."""
     result = supervisor_graph.invoke(
         {
             "lecture_text": lecture_text,
             "difficulty": difficulty,
+            "stream_callback": stream_callback,
         }
     )
     return (

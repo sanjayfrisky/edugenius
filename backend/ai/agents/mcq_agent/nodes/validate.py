@@ -1,59 +1,95 @@
 """Validation node for the MCQ Agent subgraph."""
 
+import re
 from typing import Any
 
 from backend.ai.agents.mcq_agent.state import MCQState
+from backend.ai.agents.mcq_agent.nodes.generate import MAX_MCQ_GENERATION_ATTEMPTS
 from backend.utils import logger, parse_json_response
 
 _REQUIRED_OPTION_KEYS = ("A", "B", "C", "D")
 
 
-def _validate_mcqs_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _normalize_question(question: str) -> str:
+    """Normalize case, spacing, and punctuation for duplicate detection."""
+    return (
+        re.sub(r"[^\w]+", " ", question.casefold(), flags=re.UNICODE)
+        .strip()
+        .replace("_", " ")
+    )
+
+
+def _validate_mcqs_payload(
+    payload: dict[str, Any],
+    existing_mcqs: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Keep up to 20 structurally valid, unique MCQ objects from the response."""
     mcqs = payload.get("mcqs")
-
-    if not isinstance(mcqs, list) or len(mcqs) != 20:
-        count = len(mcqs) if isinstance(mcqs, list) else 0
-        raise ValueError(
-            f"MCQ Agent generated {count} MCQs instead of exactly 20."
-        )
-
     seen_mcq_questions: set[str] = set()
     validated_mcqs: list[dict[str, Any]] = []
 
+    for item in existing_mcqs or []:
+        normalized = _normalize_question(item.get("question", ""))
+        if normalized and normalized not in seen_mcq_questions:
+            seen_mcq_questions.add(normalized)
+            validated_mcqs.append(item)
+
+    if not isinstance(mcqs, list):
+        logger.warning("MCQ Agent returned a non-list mcqs value.")
+        return validated_mcqs[:20]
+
     for idx, item in enumerate(mcqs, start=1):
+        if len(validated_mcqs) >= 20:
+            break
         if not isinstance(item, dict):
-            raise ValueError(f"MCQ #{idx} is not a valid object.")
+            logger.warning("Skipping malformed MCQ object #%d.", idx)
+            continue
 
-        question = str(item.get("question", "")).strip()
+        question_value = item.get("question")
+        question = question_value.strip() if isinstance(question_value, str) else ""
         if not question:
-            raise ValueError(f"MCQ #{idx} has an empty question.")
+            logger.warning("Skipping MCQ #%d with an empty or invalid question.", idx)
+            continue
 
-        normalized_q = question.lower()
+        normalized_q = _normalize_question(question)
+        if not normalized_q:
+            logger.warning("Skipping MCQ #%d with no meaningful question text.", idx)
+            continue
         if normalized_q in seen_mcq_questions:
-            raise ValueError(f"Duplicate MCQ detected at #{idx}.")
-        seen_mcq_questions.add(normalized_q)
+            logger.warning("Skipping duplicate MCQ at #%d.", idx)
+            continue
 
         options = item.get("options")
         if not isinstance(options, dict):
-            raise ValueError(f"MCQ #{idx} is missing options.")
+            logger.warning("Skipping MCQ #%d with missing options.", idx)
+            continue
 
         validated_options: dict[str, str] = {}
+        invalid_options = False
         for key in _REQUIRED_OPTION_KEYS:
-            val = str(options.get(key, "")).strip()
+            option_value = options.get(key)
+            val = option_value.strip() if isinstance(option_value, str) else ""
             if not val:
-                raise ValueError(f"MCQ #{idx} is missing option '{key}'.")
+                invalid_options = True
+                break
             validated_options[key] = val
+        if invalid_options:
+            logger.warning("Skipping MCQ #%d with incomplete options.", idx)
+            continue
 
-        answer = str(item.get("answer", "")).strip().upper()
+        answer_value = item.get("answer")
+        answer = answer_value.strip().upper() if isinstance(answer_value, str) else ""
         if answer not in _REQUIRED_OPTION_KEYS:
-            raise ValueError(
-                f"MCQ #{idx} has invalid answer '{answer}' (expected A, B, C, or D)."
-            )
+            logger.warning("Skipping MCQ #%d with invalid answer key.", idx)
+            continue
 
-        explanation = str(item.get("explanation", "")).strip()
+        explanation_value = item.get("explanation")
+        explanation = explanation_value.strip() if isinstance(explanation_value, str) else ""
         if not explanation:
-            raise ValueError(f"MCQ #{idx} is missing an explanation.")
+            logger.warning("Skipping MCQ #%d with missing explanation.", idx)
+            continue
 
+        seen_mcq_questions.add(normalized_q)
         validated_mcqs.append(
             {
                 "question": question,
@@ -63,25 +99,52 @@ def _validate_mcqs_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
-    return validated_mcqs
+    raw_count = len(mcqs)
+    if raw_count != 20:
+        logger.info(
+            "MCQ Agent returned %d objects; retained %d valid unique questions.",
+            raw_count,
+            len(validated_mcqs),
+        )
+    return validated_mcqs[:20]
 
 
 def validate_mcqs_node(state: MCQState) -> dict[str, Any]:
     """Parse and validate the MCQ Agent JSON output."""
     if state.get("mcq_error"):
-        return {"mcqs_data": None}
+        return {"mcqs_data": state.get("mcqs_data")}
 
     raw_response = state.get("raw_response") or ""
     provider = state.get("mcq_provider")
 
     try:
         parsed = parse_json_response(raw_response)
-        validated = _validate_mcqs_payload(parsed)
-        logger.info("MCQ Generation Agent succeeded via %s (20 MCQs).", provider)
-        return {"mcqs_data": validated, "mcq_error": None}
-    except (ValueError, TypeError) as exc:
-        logger.error("MCQ Generation Agent validation error: %s", exc)
-        return {
-            "mcqs_data": None,
-            "mcq_error": f"MCQ Generation Agent returned invalid output: {exc}",
-        }
+        validated = _validate_mcqs_payload(parsed, state.get("mcqs_data"))
+        if len(validated) == 20:
+            logger.info("MCQ Generation Agent succeeded via %s (20 valid MCQs).", provider)
+            return {"mcqs_data": validated, "mcq_error": None}
+
+        attempts = state.get("generation_attempts", 0)
+        if attempts < MAX_MCQ_GENERATION_ATTEMPTS:
+            logger.info(
+                "MCQ Agent has %d valid unique questions; retrying for %d missing.",
+                len(validated),
+                20 - len(validated),
+            )
+            return {"mcqs_data": validated, "mcq_error": None}
+
+        error = (
+            f"MCQ Agent produced {len(validated)} valid unique questions after "
+            f"{attempts} generation attempts; exactly 20 are required."
+        )
+        logger.error("MCQ Generation Agent validation error: %s", error)
+        return {"mcqs_data": None, "mcq_error": error}
+    except (ValueError, TypeError, AttributeError) as exc:
+        attempts = state.get("generation_attempts", 0)
+        existing = state.get("mcqs_data") or []
+        if attempts < MAX_MCQ_GENERATION_ATTEMPTS:
+            logger.warning("MCQ output could not be parsed; retrying generation: %s", exc)
+            return {"mcqs_data": existing, "mcq_error": None}
+        error = f"MCQ Agent returned invalid output after {attempts} attempts: {exc}"
+        logger.error("MCQ Generation Agent validation error: %s", error)
+        return {"mcqs_data": None, "mcq_error": error}

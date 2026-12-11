@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -9,9 +9,10 @@ import {
   FileText,
   Loader2,
   Sparkles,
+  Square,
   Upload,
 } from "lucide-react";
-import { generateStudyPackApi, uploadPdfFile } from "@/lib/api";
+import { AIStreamEvent, generateStudyPackApi, uploadPdfFile } from "@/lib/api";
 import { AgentProviders, DifficultyLevel, StudyPack } from "@/types/study-pack";
 
 interface InputSectionProps {
@@ -54,11 +55,19 @@ export default function InputSection({
 
   const [isExtracting, setIsExtracting] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [streamingAgent, setStreamingAgent] = useState("");
+  const [streamingPreview, setStreamingPreview] = useState("");
+  const generationControllerRef = useRef<AbortController | null>(null);
+  const streamPreviewRef = useRef<HTMLPreElement>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   const activeLectureText =
     inputMode === "pdf" ? extractedText : syllabusText.trim();
+
+  useEffect(() => {
+    if (isGenerating) streamPreviewRef.current?.scrollTo({ top: streamPreviewRef.current.scrollHeight });
+  }, [streamingPreview, isGenerating]);
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0] ?? null;
@@ -105,11 +114,25 @@ export default function InputSection({
     }
 
     setIsGenerating(true);
+    setStreamingAgent("");
+    setStreamingPreview("");
     setErrorMessage(null);
     setSuccessMessage(null);
+    const controller = new AbortController();
+    generationControllerRef.current = controller;
 
     try {
-      const result = await generateStudyPackApi(activeLectureText, difficulty);
+      const result = await generateStudyPackApi(activeLectureText, difficulty, {
+        signal: controller.signal,
+        onStreamEvent: (event: AIStreamEvent) => {
+          if (event.type === "agent_start") {
+            setStreamingAgent(event.agent ?? "AI agent");
+            setStreamingPreview("");
+          } else if (event.type === "delta" && event.content) {
+            setStreamingPreview((previous) => previous + event.content);
+          }
+        },
+      });
       const title =
         inputMode === "pdf" && selectedFile
           ? selectedFile.name.replace(/\.pdf$/i, "")
@@ -127,12 +150,10 @@ export default function InputSection({
         result.agent_providers
       );
     } catch (error) {
-      setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Failed to generate study pack."
-      );
+      if (controller.signal.aborted) setSuccessMessage("Generation stopped.");
+      else setErrorMessage(error instanceof Error ? error.message : "Failed to generate study pack.");
     } finally {
+      if (generationControllerRef.current === controller) generationControllerRef.current = null;
       setIsGenerating(false);
     }
   };
@@ -331,6 +352,17 @@ export default function InputSection({
         </div>
       )}
 
+      {isGenerating && (
+        <div className="rounded-xl border border-indigo-200 bg-white p-4 shadow-xs">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-indigo-700">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            {streamingAgent ? `${streamingAgent} is responding` : "Starting AI agents..."}
+            <span className="inline-block h-3.5 w-0.5 animate-pulse bg-indigo-500" />
+          </div>
+          <pre ref={streamPreviewRef} className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-50 p-3 font-mono text-[11px] text-slate-700">{streamingPreview}</pre>
+        </div>
+      )}
+
       {/* Step 3: Generate */}
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -346,14 +378,14 @@ export default function InputSection({
 
           <button
             type="button"
-            onClick={handleGenerate}
-            disabled={isGenerating || !activeLectureText}
+            onClick={() => isGenerating ? generationControllerRef.current?.abort() : handleGenerate()}
+            disabled={!isGenerating && !activeLectureText}
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isGenerating ? (
               <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Generating Study Pack...
+                <Square className="h-3.5 w-3.5 fill-current" />
+                Stop Generation
               </>
             ) : (
               <>
