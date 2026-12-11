@@ -1,0 +1,93 @@
+"""Centralized environment variable loading and application settings."""
+
+from dataclasses import dataclass
+from functools import lru_cache
+import os
+from pathlib import Path
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+
+# Load backend .env and frontend .env.local once at startup.
+load_dotenv(ROOT_DIR / ".env")
+load_dotenv(ROOT_DIR / "frontend" / ".env.local")
+
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+
+_PROVIDER_ENV_MAP = (
+    ("Gemini", "GEMINI_API_KEY"),
+    ("Groq", "GROQ_API_KEY"),
+    ("Mistral", "MISTRAL_API_KEY"),
+)
+
+
+def _first_env(*names: str, default: str = "") -> str:
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return default
+
+
+def _normalize_url(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return url.rstrip("/")
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable application settings loaded from environment variables."""
+
+    cors_origins: tuple[str, ...]
+    supabase_url: str
+    supabase_publishable_key: str
+    supabase_jwt_audience: str
+    gemini_api_key: str
+    groq_api_key: str
+    mistral_api_key: str
+
+    @property
+    def configured_providers(self) -> list[str]:
+        return [
+            name
+            for name, env_var in _PROVIDER_ENV_MAP
+            if os.getenv(env_var, "").strip()
+        ]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    extra_origins = [
+        origin.strip()
+        for origin in os.getenv("CORS_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+    supabase_url = _normalize_url(
+        _first_env("SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_URL")
+    )
+    supabase_key = _first_env(
+        "SUPABASE_PUBLISHABLE_KEY",
+        "SUPABASE_ANON_KEY",
+        "SUPABASE_KEY",
+        "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
+        "NEXT_PUBLIC_SUPABASE_ANON_KEY",
+    )
+    return Settings(
+        cors_origins=tuple(_DEFAULT_CORS_ORIGINS + extra_origins),
+        supabase_url=supabase_url,
+        supabase_publishable_key=supabase_key,
+        supabase_jwt_audience=_first_env("SUPABASE_JWT_AUDIENCE", default="authenticated"),
+        gemini_api_key=_first_env("GEMINI_API_KEY"),
+        groq_api_key=_first_env("GROQ_API_KEY"),
+        mistral_api_key=_first_env("MISTRAL_API_KEY"),
+    )

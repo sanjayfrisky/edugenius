@@ -1,3 +1,4 @@
+import { createClient } from "@/lib/supabase/client";
 import {
   DifficultyLevel,
   GenerateStudyPackResponse,
@@ -9,7 +10,26 @@ import {
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
 
+async function getAuthHeaders(): Promise<Record<string, string>> {
+  const supabase = createClient();
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  if (!session?.access_token) {
+    throw new Error("Your session has expired. Please sign in again.");
+  }
+
+  return {
+    Authorization: `Bearer ${session.access_token}`,
+  };
+}
+
 async function parseErrorMessage(response: Response): Promise<string> {
+  if (response.status === 401) {
+    return "Unauthorized: your session is missing or expired. Please sign in again.";
+  }
+
   try {
     const data = await response.json();
     if (typeof data?.detail === "string") {
@@ -35,11 +55,13 @@ export async function checkBackendHealth(): Promise<HealthResponse> {
 }
 
 export async function uploadPdfFile(file: File): Promise<UploadPdfResponse> {
+  const authHeaders = await getAuthHeaders();
   const formData = new FormData();
   formData.append("file", file);
 
   const response = await fetch(`${API_BASE_URL}/api/upload-pdf`, {
     method: "POST",
+    headers: authHeaders,
     body: formData,
   });
 
@@ -54,10 +76,12 @@ export async function generateStudyPackApi(
   lectureText: string,
   difficulty: DifficultyLevel
 ): Promise<GenerateStudyPackResponse> {
+  const authHeaders = await getAuthHeaders();
   const response = await fetch(`${API_BASE_URL}/api/generate-study-pack`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      ...authHeaders,
     },
     body: JSON.stringify({
       lecture_text: lectureText,
@@ -77,10 +101,12 @@ async function downloadExportFile(
   studyPack: StudyPack,
   fallbackFilename: string
 ): Promise<void> {
+  const authHeaders = await getAuthHeaders();
   const response = await fetch(`${API_BASE_URL}${endpoint}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      ...authHeaders,
     },
     body: JSON.stringify(studyPack),
   });

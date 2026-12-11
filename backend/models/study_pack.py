@@ -1,8 +1,19 @@
-from typing import Literal
+"""Pydantic models for study pack generation and export."""
+
 from pydantic import BaseModel, Field
 
+from backend.models.common import DifficultyLevel
 
-DifficultyLevel = Literal["Beginner", "Intermediate", "Advanced"]
+
+class SummarySubheading(BaseModel):
+    title: str
+    points: list[str]
+
+
+class SummarySection(BaseModel):
+    heading: str
+    overview: str = ""
+    subheadings: list[SummarySubheading] = []
 
 
 class MCQItem(BaseModel):
@@ -24,6 +35,7 @@ class GlossaryItem(BaseModel):
 
 class StudyPack(BaseModel):
     summary: list[str]
+    sections: list[SummarySection] = []
     mcqs: list[MCQItem]
     short_questions: list[ShortQuestionItem]
     glossary: list[GlossaryItem]
@@ -38,14 +50,4 @@ class GenerateStudyPackRequest(BaseModel):
 class GenerateStudyPackResponse(BaseModel):
     study_pack: StudyPack
     provider: str
-
-
-class UploadPdfResponse(BaseModel):
-    extracted_text: str
-    filename: str
-    character_count: int
-
-
-class HealthResponse(BaseModel):
-    status: str
-    configured_providers: list[str]
+    agent_providers: dict[str, str] | None = None

@@ -1,40 +1,29 @@
-import os
 import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-# Ensure project root is on sys.path so `modules.*` imports resolve cleanly
-# regardless of the working directory used to launch Uvicorn.
+# Ensure project root is on sys.path so `modules.*` and `backend.*` imports resolve
+# cleanly regardless of the working directory used to launch Uvicorn.
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-load_dotenv(ROOT_DIR / ".env")
+from backend.core.config import get_settings  # noqa: E402
+from backend.routes import router  # noqa: E402
 
-from backend.api.routes import router  # noqa: E402
+settings = get_settings()
 
 app = FastAPI(
     title="EduGenius AI API",
-    description="FastAPI wrapper around existing EduGenius AI study guide modules.",
+    description="FastAPI wrapper around EduGenius AI study guide modules and LangGraph agents.",
     version="1.0.0",
 )
 
-default_origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-extra_origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ORIGINS", "").split(",")
-    if origin.strip()
-]
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=default_origins + extra_origins,
+    allow_origins=list(settings.cors_origins),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

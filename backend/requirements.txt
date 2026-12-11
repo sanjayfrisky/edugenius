@@ -1,3 +1,6 @@
 fastapi>=0.115
 uvicorn>=0.30
 python-multipart>=0.0.9
+PyJWT[crypto]>=2.9
+supabase>=2.0
+langgraph>=0.2

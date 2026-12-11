@@ -65,7 +65,7 @@ export default function StudyMaterialsView({
     );
   }
 
-  const { studyPack, provider, difficulty, title } = activeSession;
+  const { studyPack, provider, agentProviders, difficulty, title } = activeSession;
 
   const handleExport = async (type: "pdf" | "csv" | "txt") => {
     setDownloading(type);
@@ -97,9 +97,20 @@ export default function StudyMaterialsView({
               <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
                 {difficulty}
               </span>
-              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
-                Generated via {provider}
-              </span>
+              {agentProviders?.summary_agent && agentProviders?.question_agent ? (
+                <>
+                  <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
+                    Summary Agent: {agentProviders.summary_agent}
+                  </span>
+                  <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-700">
+                    Question Agent: {agentProviders.question_agent}
+                  </span>
+                </>
+              ) : (
+                <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700">
+                  Generated via {provider}
+                </span>
+              )}
             </div>
             <h2 className="mt-2 text-xl font-bold text-slate-900">{title}</h2>
           </div>
@@ -201,6 +212,49 @@ export default function StudyMaterialsView({
             1. Summary Notes
           </h3>
         </div>
+
+        {studyPack.sections && studyPack.sections.length > 0 && (
+          <div className="mt-4 space-y-4">
+            {studyPack.sections.map((section, sIdx) => (
+              <div
+                key={sIdx}
+                className="rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+              >
+                <h4 className="text-base font-semibold text-slate-900">
+                  {section.heading}
+                </h4>
+                {section.overview && (
+                  <p className="mt-1 text-sm text-slate-600">
+                    {section.overview}
+                  </p>
+                )}
+                {section.subheadings && section.subheadings.length > 0 && (
+                  <div className="mt-3 space-y-3">
+                    {section.subheadings.map((sub, subIdx) => (
+                      <div key={subIdx} className="pl-2">
+                        <h5 className="text-sm font-semibold text-indigo-900">
+                          {sub.title}
+                        </h5>
+                        <ul className="mt-1.5 space-y-1">
+                          {sub.points.map((pt, pIdx) => (
+                            <li
+                              key={pIdx}
+                              className="flex items-start gap-2.5 text-sm text-slate-700"
+                            >
+                              <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-indigo-500" />
+                              <span>{pt}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         <ul className="mt-4 space-y-2.5">
           {studyPack.summary.map((point, index) => (
             <li

@@ -1,4 +1,6 @@
 import os
+import re
+import time
 
 from dotenv import load_dotenv
 
@@ -76,7 +78,24 @@ def _safe_error(error, api_key):
     message = str(error).strip() or error.__class__.__name__
     if api_key:
         message = message.replace(api_key, "[redacted]")
+    # Provider exceptions can include account identifiers; keep those out of
+    # API responses and logs while retaining the useful status and reason.
+    message = re.sub(r"\borg_[A-Za-z0-9_-]+\b", "[redacted organization]", message)
     return f"{error.__class__.__name__}: {message}"
+
+
+def _retry_delay(error):
+    """Return a bounded delay for transient provider congestion/rate limits."""
+    status_code = getattr(error, "status_code", None)
+    message = str(error)
+    if status_code == 429 or "rate_limit_exceeded" in message.lower():
+        match = re.search(r"try again in\s+([0-9.]+)s", message, re.IGNORECASE)
+        # Groq includes its reset estimate in the error. Cap the wait so a
+        # single request cannot hold a web worker indefinitely.
+        return min(float(match.group(1)), 45.0) if match else 5.0
+    if status_code == 503 or "unavailable" in message.lower():
+        return 2.0
+    return None
 
 
 def generate_ai_response(prompt, max_tokens=2000):
@@ -99,7 +118,17 @@ def generate_ai_response(prompt, max_tokens=2000):
             model = provider["default_model"]
 
         try:
-            result = provider["generate"](prompt, max_tokens, api_key, model)
+            result = None
+            for attempt in range(2):
+                try:
+                    result = provider["generate"](prompt, max_tokens, api_key, model)
+                    break
+                except Exception as error:
+                    delay = _retry_delay(error)
+                    if attempt == 0 and delay is not None:
+                        time.sleep(delay)
+                        continue
+                    raise
             if not isinstance(result, str) or not result.strip():
                 raise ValueError("The provider returned an empty response.")
             return result.strip(), None, provider["name"]

@@ -12,14 +12,15 @@ import {
   Upload,
 } from "lucide-react";
 import { generateStudyPackApi, uploadPdfFile } from "@/lib/api";
-import { DifficultyLevel, StudyPack } from "@/types/study-pack";
+import { AgentProviders, DifficultyLevel, StudyPack } from "@/types/study-pack";
 
 interface InputSectionProps {
   onStudyPackGenerated: (
     studyPack: StudyPack,
     provider: string,
     difficulty: DifficultyLevel,
-    title: string
+    title: string,
+    agentProviders?: AgentProviders
   ) => void;
 }
 
@@ -122,7 +123,8 @@ export default function InputSection({
         result.study_pack,
         result.provider,
         difficulty,
-        title
+        title,
+        result.agent_providers
       );
     } catch (error) {
       setErrorMessage(

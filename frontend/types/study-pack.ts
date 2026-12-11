@@ -1,5 +1,16 @@
 export type DifficultyLevel = "Beginner" | "Intermediate" | "Advanced";
 
+export interface SummarySubheading {
+  title: string;
+  points: string[];
+}
+
+export interface SummarySection {
+  heading: string;
+  overview: string;
+  subheadings: SummarySubheading[];
+}
+
 export interface MCQItem {
   question: string;
   options: Record<string, string>;
@@ -19,15 +30,22 @@ export interface GlossaryItem {
 
 export interface StudyPack {
   summary: string[];
+  sections?: SummarySection[];
   mcqs: MCQItem[];
   short_questions: ShortQuestionItem[];
   glossary: GlossaryItem[];
   study_order: string[];
 }
 
+export interface AgentProviders {
+  summary_agent?: string;
+  question_agent?: string;
+}
+
 export interface GenerateStudyPackResponse {
   study_pack: StudyPack;
   provider: string;
+  agent_providers?: AgentProviders;
 }
 
 export interface UploadPdfResponse {
@@ -46,6 +64,7 @@ export interface SavedStudySession {
   title: string;
   difficulty: DifficultyLevel;
   provider: string;
+  agentProviders?: AgentProviders;
   createdAt: string;
   studyPack: StudyPack;
 }
