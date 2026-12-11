@@ -10,3 +10,4 @@ class SummaryState(TypedDict, total=False):
     summary_data: dict[str, Any] | None
     summary_provider: str | None
     summary_error: str | None
+    stream_callback: Any

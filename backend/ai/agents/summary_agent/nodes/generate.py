@@ -3,7 +3,7 @@
 from typing import Any
 
 from backend.ai.agents.summary_agent.state import SummaryState
-from backend.ai.llm_client import generate_response
+from backend.ai.llm_client import generate_response, generate_response_with_callback, stream_was_cancelled
 from backend.utils import MAX_LECTURE_CHARS, logger, normalize_difficulty
 
 SUMMARY_PROMPT_TEMPLATE = """
@@ -80,7 +80,18 @@ def generate_summary_node(state: SummaryState) -> dict[str, Any]:
     )
 
     logger.info("Summary Notes Agent started (difficulty=%s).", level)
-    raw_response, error, provider = generate_response(prompt, max_tokens=4000)
+    stream_callback = state.get("stream_callback")
+    if stream_callback and stream_was_cancelled(stream_callback):
+        return {"raw_response": None, "summary_data": None, "summary_error": "Generation was stopped."}
+    if stream_callback:
+        stream_callback({"type": "agent_start", "agent": "Summary notes"})
+        raw_response, error, provider = generate_response_with_callback(
+            prompt,
+            4000,
+            lambda event: stream_callback({**event, "agent": "Summary notes"}),
+        )
+    else:
+        raw_response, error, provider = generate_response(prompt, max_tokens=4000)
 
     if error or not raw_response:
         logger.error("Summary Notes Agent provider failure: %s", error)

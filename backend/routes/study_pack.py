@@ -1,6 +1,10 @@
 """Study pack generation endpoint."""
 
+from queue import Queue
+from threading import Event, Thread
+
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 
 from backend.ai.agents import coordinate_study_pack
 from backend.core.security import AuthenticatedUser, get_current_user
@@ -9,8 +13,55 @@ from backend.models.study_pack import (
     GenerateStudyPackResponse,
     StudyPack,
 )
+from backend.utils.sse import encode_sse
 
 router = APIRouter()
+
+
+def _stream_study_pack(lecture_text: str, difficulty: str):
+    events: Queue[dict | None] = Queue()
+    cancelled = Event()
+
+    def publish(event: dict) -> bool:
+        if cancelled.is_set():
+            return False
+        events.put({"type": "agent_event", **event})
+        return True
+
+    publish.cancelled = cancelled.is_set
+
+    def run_generation() -> None:
+        try:
+            study_pack, error, agent_providers = coordinate_study_pack(
+                lecture_text,
+                difficulty,
+                stream_callback=publish,
+            )
+            if error or not study_pack:
+                events.put({"type": "error", "error": error or "Study pack generation failed."})
+            else:
+                providers = list(dict.fromkeys((agent_providers or {}).values()))
+                result = GenerateStudyPackResponse(
+                    study_pack=StudyPack(**study_pack),
+                    provider=" + ".join(providers) if providers else "Unknown",
+                    agent_providers=agent_providers,
+                )
+                events.put({"type": "final", "response": result.model_dump(mode="json")})
+                events.put({"type": "done"})
+        except Exception:
+            events.put({"type": "error", "error": "Study pack generation failed."})
+        finally:
+            events.put(None)
+
+    Thread(target=run_generation, name="study-pack-stream", daemon=True).start()
+    try:
+        while True:
+            event = events.get()
+            if event is None:
+                break
+            yield encode_sse(event)
+    finally:
+        cancelled.set()
 
 
 @router.post("/generate-study-pack", response_model=GenerateStudyPackResponse)
@@ -23,6 +74,13 @@ def create_study_pack(
         raise HTTPException(
             status_code=400,
             detail="Please provide lecture or syllabus content.",
+        )
+
+    if payload.stream:
+        return StreamingResponse(
+            _stream_study_pack(payload.lecture_text, payload.difficulty),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
     study_pack, error, agent_providers = coordinate_study_pack(
