@@ -9,12 +9,16 @@ from backend.ai.rag.embeddings import (
     EMBEDDING_DIMENSIONS,
     EMBEDDING_MODEL,
     EmbeddingGenerationError,
+    clear_embedding_cache,
     embed_text,
+    embed_texts,
+    get_embedding_metrics,
 )
 
 
 class TestEmbeddingGeneration(unittest.TestCase):
     def setUp(self):
+        clear_embedding_cache()
         self.values = [0.125] * EMBEDDING_DIMENSIONS
         self.client = MagicMock()
         self.client.models.embed_content.return_value = SimpleNamespace(
@@ -92,6 +96,54 @@ class TestEmbeddingGeneration(unittest.TestCase):
                     client_factory.assert_not_called()
                 finally:
                     get_settings.cache_clear()
+
+    def test_embedding_batching_and_cache_reuse_for_duplicate_and_changed_chunks(self):
+        vec_a = [0.1] * EMBEDDING_DIMENSIONS
+        vec_b = [0.2] * EMBEDDING_DIMENSIONS
+        vec_c = [0.3] * EMBEDDING_DIMENSIONS
+        self.client.models.embed_content.side_effect = [
+            SimpleNamespace(embeddings=[SimpleNamespace(values=vec_a), SimpleNamespace(values=vec_b)]),
+            SimpleNamespace(embeddings=[SimpleNamespace(values=vec_c)]),
+        ]
+
+        first = embed_texts(
+            ["Chunk alpha", "Chunk beta", "Chunk alpha"],
+            client=self.client,
+            document_id="doc-1",
+        )
+        self.assertEqual(first, [vec_a, vec_b, vec_a])
+        self.assertEqual(self.client.models.embed_content.call_count, 1)
+        self.assertEqual(
+            self.client.models.embed_content.call_args.kwargs["contents"],
+            ["Chunk alpha", "Chunk beta"],
+        )
+
+        # Unchanged chunks hit cache; only changed chunk calls API.
+        second = embed_texts(
+            ["Chunk alpha", "Chunk gamma"],
+            client=self.client,
+            document_id="doc-1",
+        )
+        self.assertEqual(second, [vec_a, vec_c])
+        self.assertEqual(self.client.models.embed_content.call_count, 2)
+        self.assertEqual(self.client.models.embed_content.call_args.kwargs["contents"], "Chunk gamma")
+        metrics = get_embedding_metrics()
+        self.assertEqual(metrics["requests"], 2)
+        self.assertEqual(metrics["cache_hits"], 2)
+
+    def test_embedding_rate_limit_is_tracked_separately(self):
+        rate_err = RuntimeError("429 resource_exhausted try again in 5s")
+        rate_err.status_code = 429
+        self.client.models.embed_content.side_effect = [
+            rate_err,
+            SimpleNamespace(embeddings=[SimpleNamespace(values=self.values)]),
+        ]
+        with patch("backend.ai.rag.embeddings.time.sleep"):
+            result = embed_text("Rate limited chunk", client=self.client, retry_delay_seconds=0.1)
+        self.assertEqual(len(result), EMBEDDING_DIMENSIONS)
+        metrics = get_embedding_metrics()
+        self.assertEqual(metrics["rate_limit_hits"], 1)
+        self.assertIsNotNone(metrics["last_reset_at"])
 
 
 if __name__ == "__main__":
