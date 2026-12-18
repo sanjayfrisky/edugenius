@@ -13,6 +13,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import ResizableSidebar from "@/components/ResizableSidebar";
 import { Conversation } from "@/types/study-pack";
 
 interface ChatSidebarProps {
@@ -22,7 +23,6 @@ interface ChatSidebarProps {
   onSelectConversation: (conversationId: string) => void;
   onRenameConversation: (conversationId: string, newTitle: string) => void;
   onDeleteConversation: (conversationId: string) => void;
-  sidebarOpen: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   user: {
@@ -41,7 +41,6 @@ export default function ChatSidebar({
   onSelectConversation,
   onRenameConversation,
   onDeleteConversation,
-  sidebarOpen,
   mobileOpen,
   onCloseMobile,
   user,
@@ -84,17 +83,18 @@ export default function ChatSidebar({
     setEditingTitle("");
   };
 
-  const initials = user.fullName
-    .split(" ")
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? "")
-    .join("") || "S";
+  const initials =
+    user.fullName
+      .split(" ")
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase() ?? "")
+      .join("") || "S";
 
   const sidebarBody = (
-    <div className="flex h-full w-72 flex-col justify-between bg-slate-900 text-slate-100">
+    <div className="flex h-full w-full flex-col justify-between bg-card text-ink">
       {/* Top: New Chat + Search */}
-      <div className="space-y-3 border-b border-slate-800 p-3.5">
+      <div className="space-y-3 border-b border-line p-3.5">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -102,7 +102,7 @@ export default function ChatSidebar({
               onNewChat();
               onCloseMobile();
             }}
-            className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-500"
+            className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-accent px-3.5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-accent-hover"
           >
             <Plus className="h-4 w-4" />
             <span>New Chat</span>
@@ -111,7 +111,7 @@ export default function ChatSidebar({
           <button
             type="button"
             onClick={onCloseMobile}
-            className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white lg:hidden"
+            className="rounded-lg p-2 text-muted hover:bg-secondary hover:text-ink lg:hidden"
             aria-label="Close sidebar"
           >
             <X className="h-4 w-4" />
@@ -119,25 +119,25 @@ export default function ChatSidebar({
         </div>
 
         <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search conversations..."
-            className="w-full rounded-xl border border-slate-800 bg-slate-800/70 py-2 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
+            className="w-full rounded-xl border border-line bg-main py-2 pl-8 pr-3 text-xs text-ink placeholder:text-muted focus:border-accent focus:outline-none"
           />
         </div>
       </div>
 
       {/* Middle: Recent Chats */}
       <div className="flex-1 overflow-y-auto px-2.5 py-3" ref={menuRef}>
-        <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+        <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-muted">
           Recent Chats
         </div>
 
         {filteredConversations.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-800 px-3 py-6 text-center text-xs text-slate-400">
+          <div className="rounded-xl border border-dashed border-line-strong bg-main/60 px-3 py-6 text-center text-xs text-muted">
             {searchQuery.trim()
               ? "No matching conversations."
               : "No conversations yet. Start a new chat!"}
@@ -151,7 +151,7 @@ export default function ChatSidebar({
               return (
                 <li key={conv.id} className="relative">
                   {isEditing ? (
-                    <div className="flex items-center gap-1 rounded-xl bg-slate-800 px-2 py-1.5">
+                    <div className="flex items-center gap-1 rounded-xl border border-line bg-secondary px-2 py-1.5">
                       <input
                         type="text"
                         value={editingTitle}
@@ -161,12 +161,12 @@ export default function ChatSidebar({
                           if (e.key === "Escape") setEditingId(null);
                         }}
                         autoFocus
-                        className="min-w-0 flex-1 rounded bg-slate-900 px-2 py-1 text-xs text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        className="min-w-0 flex-1 rounded bg-card px-2 py-1 text-xs text-ink focus:outline-none focus:ring-1 focus:ring-accent"
                       />
                       <button
                         type="button"
                         onClick={() => commitRename(conv.id)}
-                        className="rounded p-1 text-emerald-400 hover:bg-slate-700"
+                        className="rounded p-1 text-success-ink hover:bg-success-soft"
                         aria-label="Save title"
                       >
                         <Check className="h-3.5 w-3.5" />
@@ -174,7 +174,7 @@ export default function ChatSidebar({
                       <button
                         type="button"
                         onClick={() => setEditingId(null)}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-700"
+                        className="rounded p-1 text-muted hover:bg-card"
                         aria-label="Cancel rename"
                       >
                         <X className="h-3.5 w-3.5" />
@@ -184,8 +184,8 @@ export default function ChatSidebar({
                     <div
                       className={`group flex items-center justify-between rounded-xl px-2.5 py-2 text-sm transition ${
                         isActive
-                          ? "bg-indigo-600/20 text-white ring-1 ring-indigo-500/40"
-                          : "text-slate-300 hover:bg-slate-800/80 hover:text-white"
+                          ? "bg-success-soft text-success-ink ring-1 ring-line-strong"
+                          : "text-ink hover:bg-secondary"
                       }`}
                     >
                       <button
@@ -198,7 +198,7 @@ export default function ChatSidebar({
                       >
                         <MessageSquare
                           className={`h-4 w-4 shrink-0 ${
-                            isActive ? "text-indigo-400" : "text-slate-400"
+                            isActive ? "text-success-ink" : "text-muted"
                           }`}
                         />
                         <span className="truncate text-xs font-medium">
@@ -214,7 +214,7 @@ export default function ChatSidebar({
                             prev === conv.id ? null : conv.id
                           );
                         }}
-                        className={`ml-1 rounded-lg p-1 text-slate-400 transition hover:bg-slate-700 hover:text-white ${
+                        className={`ml-1 rounded-lg p-1 text-muted transition hover:bg-card hover:text-ink ${
                           menuOpenId === conv.id
                             ? "opacity-100"
                             : "opacity-0 group-hover:opacity-100 focus:opacity-100"
@@ -227,11 +227,11 @@ export default function ChatSidebar({
                   )}
 
                   {menuOpenId === conv.id && (
-                    <div className="absolute right-2 top-9 z-50 w-36 rounded-xl border border-slate-700 bg-slate-800 p-1 shadow-xl">
+                    <div className="absolute right-2 top-9 z-50 w-36 rounded-xl border border-line bg-card p-1 shadow-xl">
                       <button
                         type="button"
                         onClick={() => startRename(conv)}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-ink hover:bg-secondary"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                         Rename
@@ -242,7 +242,7 @@ export default function ChatSidebar({
                           setMenuOpenId(null);
                           onDeleteConversation(conv.id);
                         }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-rose-400 hover:bg-rose-500/15"
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-error-ink hover:bg-error-soft"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                         Delete
@@ -257,23 +257,23 @@ export default function ChatSidebar({
       </div>
 
       {/* Bottom: User Profile, Account & Logout */}
-      <div className="space-y-2 border-t border-slate-800 p-3">
+      <div className="space-y-2 border-t border-line p-3">
         <button
           type="button"
           onClick={() => {
             onOpenSettings();
             onCloseMobile();
           }}
-          className="flex w-full items-center gap-2.5 rounded-xl bg-slate-800/60 p-2.5 text-left transition hover:bg-slate-800"
+          className="flex w-full items-center gap-2.5 rounded-xl border border-line bg-main p-2.5 text-left transition hover:bg-secondary"
         >
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-indigo-600 text-xs font-bold text-white">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-xs font-bold text-white">
             {initials}
           </div>
           <div className="min-w-0 flex-1">
-            <p className="truncate text-xs font-semibold text-white">
+            <p className="truncate text-xs font-semibold text-ink">
               {user.fullName}
             </p>
-            <p className="truncate text-[11px] text-slate-400">{user.email}</p>
+            <p className="truncate text-[11px] text-muted">{user.email}</p>
           </div>
         </button>
 
@@ -281,7 +281,7 @@ export default function ChatSidebar({
           type="button"
           onClick={onLogout}
           disabled={isLoggingOut}
-          className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/80 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white disabled:opacity-60"
+          className="flex w-full items-center justify-center gap-2 rounded-xl border border-line bg-card px-3 py-2 text-xs font-medium text-muted transition hover:bg-secondary hover:text-ink disabled:opacity-60"
         >
           {isLoggingOut ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -295,26 +295,8 @@ export default function ChatSidebar({
   );
 
   return (
-    <>
-      {/* Desktop collapsible sidebar */}
-      <aside
-        className={`hidden shrink-0 overflow-hidden border-r border-slate-800 transition-all duration-200 lg:block ${
-          sidebarOpen ? "w-72" : "w-0 border-r-0"
-        }`}
-      >
-        {sidebarBody}
-      </aside>
-
-      {/* Mobile & Tablet drawer */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
-            onClick={onCloseMobile}
-          />
-          <div className="relative z-10 h-full">{sidebarBody}</div>
-        </div>
-      )}
-    </>
+    <ResizableSidebar mobileOpen={mobileOpen} onCloseMobile={onCloseMobile}>
+      {sidebarBody}
+    </ResizableSidebar>
   );
 }

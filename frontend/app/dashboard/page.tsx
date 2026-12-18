@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import DashboardClient from "@/components/DashboardClient";
+import { PageSkeleton } from "@/components/LoadingIndicator";
 import { createClient } from "@/lib/supabase/server";
 
 async function AuthenticatedDashboard() {
@@ -35,7 +36,7 @@ async function AuthenticatedDashboard() {
 
 export default function DashboardPage() {
   return (
-    <Suspense fallback={<div className="min-h-screen bg-slate-50" />}>
+    <Suspense fallback={<PageSkeleton />}>
       <AuthenticatedDashboard />
     </Suspense>
   );

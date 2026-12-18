@@ -4,6 +4,7 @@ import {
   DifficultyLevel,
   GenerateStudyPackResponse,
   HealthResponse,
+  IngestionJobStatus,
   RAGResponse,
   StudyPack,
   StudyDocumentOption,
@@ -73,6 +74,30 @@ export async function uploadPdfFile(file: File): Promise<UploadPdfResponse> {
   }
 
   return response.json();
+}
+
+export async function getIngestionJobStatusApi(jobId: string): Promise<IngestionJobStatus> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(`${API_BASE_URL}/api/ingestion/jobs/${encodeURIComponent(jobId)}`, {
+    headers: authHeaders,
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(await parseErrorMessage(response));
+  return response.json();
+}
+
+export async function waitForIngestionJob(
+  jobId: string,
+  onUpdate: (status: IngestionJobStatus) => void,
+  maxChecks = 30
+): Promise<IngestionJobStatus | null> {
+  for (let check = 0; check < maxChecks; check += 1) {
+    const status = await getIngestionJobStatusApi(jobId);
+    onUpdate(status);
+    if (status.status === "completed" || status.status === "failed") return status;
+    await new Promise((resolve) => window.setTimeout(resolve, 2000));
+  }
+  return null;
 }
 
 export async function generateStudyPackApi(
@@ -231,6 +256,13 @@ async function consumeAIEventStream(
       throw new Error("The response stream ended before completion.");
     }
   } catch (error) {
+    if (signal.aborted) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The fetch abort may already have closed the stream.
+      }
+    }
     if (!signal.aborted) throw error;
   } finally {
     reader.releaseLock();

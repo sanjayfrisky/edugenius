@@ -48,10 +48,10 @@ export default function GoogleSignInButton({
       type="button"
       onClick={handleGoogleSignIn}
       disabled={isLoading}
-      className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+      className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl border border-line bg-card px-4 py-2.5 text-sm font-semibold text-ink shadow-xs transition-colors hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-60"
     >
       {isLoading ? (
-        <Loader2 className="h-4 w-4 animate-spin text-slate-500" />
+        <Loader2 className="h-4 w-4 animate-spin text-muted" />
       ) : (
         <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
           <path

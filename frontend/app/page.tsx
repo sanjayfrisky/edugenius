@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
+import { PageSkeleton } from "@/components/LoadingIndicator";
 import { createClient } from "@/lib/supabase/server";
 
 async function HomeRedirect() {
@@ -20,7 +21,7 @@ async function HomeRedirect() {
 
 export default function HomePage() {
   return (
-    <Suspense fallback={<div className="min-h-screen bg-slate-50" />}>
+    <Suspense fallback={<PageSkeleton />}>
       <HomeRedirect />
     </Suspense>
   );

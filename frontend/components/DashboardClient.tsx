@@ -2,17 +2,20 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { BookOpen, ClipboardCheck, Layers, Sparkles } from "lucide-react";
-import ChatSidebar from "@/components/ChatSidebar";
+import { BookOpen, ClipboardCheck, LayoutGrid, Sparkles } from "lucide-react";
 import ChatView from "@/components/ChatView";
+import DashboardOverview from "@/components/DashboardOverview";
 import InputSection from "@/components/InputSection";
+import PluginsView from "@/components/PluginsView";
 import QuizView from "@/components/QuizView";
+import ResponsiveLayout from "@/components/ResponsiveLayout";
 import SettingsView from "@/components/SettingsView";
 import StudyMaterialsView from "@/components/StudyMaterialsView";
-import TopNav, { TopNavSection } from "@/components/TopNav";
+import { TopNavSection } from "@/components/TopNav";
 import {
   checkBackendHealth,
   generateStudyPackApi,
+  waitForIngestionJob,
   listStudyDocumentsApi,
   streamChatMessageApi,
   streamRagQuestionApi,
@@ -50,7 +53,7 @@ interface DashboardClientProps {
   user: AuthenticatedUser;
 }
 
-type DashboardSubTab = "generate" | "materials" | "quiz";
+type DashboardSubTab = "overview" | "generate" | "materials" | "quiz";
 
 function deriveConversationTitle(text: string): string {
   const cleaned = text.replace(/\s+/g, " ").trim();
@@ -61,18 +64,19 @@ function deriveConversationTitle(text: string): string {
 export default function DashboardClient({ user }: DashboardClientProps) {
   const router = useRouter();
   const studyStorageKey = `edugenius_sessions_v1_${user.id}`;
+  const practicedStorageKey = `edugenius_practiced_v1_${user.id}`;
 
   // Navigation & layout state
   const [activeSection, setActiveSection] = useState<TopNavSection>("chat");
   const [dashboardTab, setDashboardTab] =
-    useState<DashboardSubTab>("generate");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+    useState<DashboardSubTab>("overview");
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // Study packs state (existing EduGenius features)
   const [sessions, setSessions] = useState<SavedStudySession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [questionsPracticed, setQuestionsPracticed] = useState(0);
 
   // Chat conversations state
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -83,6 +87,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const [isSending, setIsSending] = useState(false);
   const streamControllerRef = useRef<AbortController | null>(null);
   const [isUploadingPdf, setIsUploadingPdf] = useState(false);
+  const [ingestionStatus, setIngestionStatus] = useState<string | null>(null);
   const [isGeneratingPack, setIsGeneratingPack] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [studyDocuments, setStudyDocuments] = useState<StudyDocumentOption[]>([]);
@@ -137,6 +142,13 @@ export default function DashboardClient({ user }: DashboardClientProps) {
             setActiveSessionId(parsed[0].id);
           }
         }
+        const rawPracticed = localStorage.getItem(practicedStorageKey);
+        if (rawPracticed) {
+          const parsedCount = Number(rawPracticed);
+          if (!Number.isNaN(parsedCount) && parsedCount >= 0) {
+            setQuestionsPracticed(parsedCount);
+          }
+        }
       } catch {
         // Ignore malformed local storage
       }
@@ -144,7 +156,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     return () => {
       active = false;
     };
-  }, [studyStorageKey]);
+  }, [studyStorageKey, practicedStorageKey]);
 
   useEffect(() => {
     try {
@@ -442,6 +454,14 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     setIsUploadingPdf(true);
     try {
       const data = await uploadPdfFile(file);
+      setIngestionStatus(data.ingestion_status);
+      void waitForIngestionJob(data.ingestion_job_id, (job) => {
+        setIngestionStatus(job.status);
+        if (job.status === "completed") {
+          setSelectedDocumentId(job.document_id);
+          void listStudyDocumentsApi().then(setStudyDocuments).catch(() => undefined);
+        }
+      }).catch(() => setIngestionStatus("status unavailable"));
       const cleanTitle = data.filename.replace(/\.pdf$/i, "");
       const targetConv = await ensureActiveConversation(cleanTitle);
       const now = new Date().toISOString();
@@ -568,199 +588,191 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     setActiveSection("dashboard");
   };
 
+  const handleQuizSubmitted = (answeredCount: number) => {
+    setQuestionsPracticed((prev) => {
+      const next = prev + answeredCount;
+      try {
+        localStorage.setItem(practicedStorageKey, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50">
-      <TopNav
-        activeSection={activeSection}
-        onSelectSection={setActiveSection}
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
-        onToggleMobileDrawer={() => setMobileDrawerOpen((prev) => !prev)}
-        backendOnline={backendOnline}
-        user={{ fullName: user.fullName, email: user.email }}
-        onLogout={handleLogout}
-        isLoggingOut={isLoggingOut}
-      />
-
-      <div className="flex pt-16">
-        <ChatSidebar
-          conversations={conversations}
-          activeConversationId={activeConversationId}
-          onNewChat={handleNewChat}
-          onSelectConversation={handleSelectConversation}
-          onRenameConversation={handleRenameConversation}
-          onDeleteConversation={handleDeleteConversation}
-          sidebarOpen={sidebarOpen}
-          mobileOpen={mobileDrawerOpen}
-          onCloseMobile={() => setMobileDrawerOpen(false)}
-          user={{ fullName: user.fullName, email: user.email }}
-          onOpenSettings={() => setActiveSection("settings")}
-          onLogout={handleLogout}
-          isLoggingOut={isLoggingOut}
+    <ResponsiveLayout
+      activeSection={activeSection}
+      onSelectSection={setActiveSection}
+      mobileDrawerOpen={mobileDrawerOpen}
+      onToggleMobileDrawer={() => setMobileDrawerOpen((prev) => !prev)}
+      onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
+      backendOnline={backendOnline}
+      user={{ fullName: user.fullName, email: user.email }}
+      conversations={conversations}
+      activeConversationId={activeConversationId}
+      onNewChat={handleNewChat}
+      onSelectConversation={handleSelectConversation}
+      onRenameConversation={handleRenameConversation}
+      onDeleteConversation={handleDeleteConversation}
+      onLogout={handleLogout}
+      isLoggingOut={isLoggingOut}
+    >
+      {activeSection === "chat" && (
+        <ChatView
+          conversation={activeConversation}
+          difficulty={difficulty}
+          onChangeDifficulty={setDifficulty}
+          onSendMessage={handleSendMessage}
+          onStopGeneration={handleStopGeneration}
+          onAttachPdf={handleAttachPdf}
+          onClearAttachment={handleClearAttachment}
+          onGenerateStudyPackFromContext={
+            handleGenerateStudyPackFromContext
+          }
+          onOpenDashboardTab={openDashboardTab}
+          studyDocuments={visibleStudyDocuments}
+          selectedDocumentId={activeSelectedDocumentId}
+          onSelectStudyDocument={setSelectedDocumentId}
+          isLoadingStudyDocuments={isLoadingStudyDocuments}
+          hasStudyPack={Boolean(activeSession)}
+          isSending={isSending}
+          isUploadingPdf={isUploadingPdf}
+          ingestionStatus={ingestionStatus}
+          isGeneratingPack={isGeneratingPack}
+          errorMessage={chatError}
         />
+      )}
 
-        <main className="min-w-0 flex-1">
-          {activeSection === "chat" && (
-            <ChatView
-              conversation={activeConversation}
-              difficulty={difficulty}
-              onChangeDifficulty={setDifficulty}
-              onSendMessage={handleSendMessage}
-              onStopGeneration={handleStopGeneration}
-              onAttachPdf={handleAttachPdf}
-              onClearAttachment={handleClearAttachment}
-              onGenerateStudyPackFromContext={
-                handleGenerateStudyPackFromContext
-              }
-              onOpenDashboardTab={openDashboardTab}
+      {activeSection === "dashboard" && (
+        <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8">
+          <header className="saas-card p-6">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <div className="inline-flex items-center gap-2 rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success-ink">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Study Guide Studio
+                </div>
+                <h1 className="mt-2 text-2xl font-bold tracking-tight text-ink">
+                  Welcome back, {user.fullName}
+                </h1>
+              </div>
+
+              {/* Dashboard Sub-navigation */}
+              <div className="flex flex-wrap gap-1.5 rounded-xl bg-secondary p-1">
+                {(
+                  [
+                    {
+                      id: "overview",
+                      label: "Overview",
+                      icon: LayoutGrid,
+                    },
+                    {
+                      id: "generate",
+                      label: "Generate Study Guide",
+                      icon: Sparkles,
+                    },
+                    {
+                      id: "materials",
+                      label: "My Study Materials",
+                      icon: BookOpen,
+                    },
+                    {
+                      id: "quiz",
+                      label: "Quiz (20 MCQs)",
+                      icon: ClipboardCheck,
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const Icon = tab.icon;
+                  const isActive = dashboardTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setDashboardTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                        isActive
+                          ? "bg-card text-accent-ink shadow-xs"
+                          : "text-muted hover:text-ink"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </header>
+
+          {dashboardTab === "overview" && (
+            <DashboardOverview
+              userName={user.fullName}
+              sessions={sessions}
               studyDocuments={visibleStudyDocuments}
-              selectedDocumentId={activeSelectedDocumentId}
-              onSelectStudyDocument={setSelectedDocumentId}
-              isLoadingStudyDocuments={isLoadingStudyDocuments}
-              hasStudyPack={Boolean(activeSession)}
-              isSending={isSending}
-              isUploadingPdf={isUploadingPdf}
-              isGeneratingPack={isGeneratingPack}
-              errorMessage={chatError}
+              conversations={conversations}
+              questionsPracticed={questionsPracticed}
+              onSelectTab={setDashboardTab}
+              onSelectSession={setActiveSessionId}
+              onOpenConversation={(convId) => {
+                handleSelectConversation(convId);
+                setActiveSection("chat");
+              }}
+              onUploadLecturePdf={() => setActiveSection("chat")}
             />
           )}
 
-          {activeSection === "dashboard" && (
-            <div className="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-8">
-              <header className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <div className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Study Guide Studio
-                    </div>
-                    <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900">
-                      Welcome back, {user.fullName}
-                    </h1>
-                  </div>
-
-                  {/* Dashboard Sub-navigation */}
-                  <div className="flex flex-wrap gap-1.5 rounded-xl bg-slate-100 p-1">
-                    {(
-                      [
-                        {
-                          id: "generate",
-                          label: "Generate Study Guide",
-                          icon: Sparkles,
-                        },
-                        {
-                          id: "materials",
-                          label: "My Study Materials",
-                          icon: BookOpen,
-                        },
-                        {
-                          id: "quiz",
-                          label: "Quiz (20 MCQs)",
-                          icon: ClipboardCheck,
-                        },
-                      ] as const
-                    ).map((tab) => {
-                      const Icon = tab.icon;
-                      const isActive = dashboardTab === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setDashboardTab(tab.id)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                            isActive
-                              ? "bg-white text-indigo-700 shadow-xs"
-                              : "text-slate-600 hover:text-slate-900"
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" />
-                          {tab.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="mt-5 grid gap-3 sm:grid-cols-3">
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                      <Layers className="h-4 w-4 text-indigo-600" />
-                      Saved Study Guides
-                    </div>
-                    <p className="mt-1 text-xl font-bold text-slate-900">
-                      {sessions.length}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                      <BookOpen className="h-4 w-4 text-indigo-600" />
-                      Active Study Pack
-                    </div>
-                    <p className="mt-1 truncate text-sm font-semibold text-slate-900">
-                      {activeSession ? activeSession.title : "None generated"}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                      <ClipboardCheck className="h-4 w-4 text-indigo-600" />
-                      AI Providers Ready
-                    </div>
-                    <p className="mt-1 text-sm font-semibold text-slate-900">
-                      {health?.configured_providers.length
-                        ? health.configured_providers.join(" → ")
-                        : backendOnline === false
-                        ? "Backend Offline"
-                        : "Checking..."}
-                    </p>
-                  </div>
-                </div>
-              </header>
-
-              {dashboardTab === "generate" && (
-                <InputSection onStudyPackGenerated={handleStudyPackGenerated} />
-              )}
-
-              {dashboardTab === "materials" && (
-                <StudyMaterialsView
-                  sessions={sessions}
-                  activeSession={activeSession}
-                  onSelectSession={setActiveSessionId}
-                  onStartQuiz={() => setDashboardTab("quiz")}
-                  onGoToGenerate={() => setDashboardTab("generate")}
-                />
-              )}
-
-              {dashboardTab === "quiz" && (
-                <QuizView
-                  key={activeSession?.id ?? "empty"}
-                  mcqs={activeSession?.studyPack.mcqs ?? []}
-                  title={activeSession?.title}
-                  onGoToGenerate={() => setDashboardTab("generate")}
-                />
-              )}
-            </div>
+          {dashboardTab === "generate" && (
+            <InputSection onStudyPackGenerated={handleStudyPackGenerated} />
           )}
 
-          {activeSection === "settings" && (
-            <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-8">
-              <div>
-                <h1 className="text-2xl font-bold text-slate-900">Settings</h1>
-                <p className="mt-1 text-sm text-slate-500">
-                  Inspect backend connectivity and configured AI provider
-                  fallback status.
-                </p>
-              </div>
-              <SettingsView
-                health={health}
-                backendOnline={backendOnline}
-                onRefreshHealth={refreshHealth}
-              />
-            </div>
+          {dashboardTab === "materials" && (
+            <StudyMaterialsView
+              sessions={sessions}
+              activeSession={activeSession}
+              onSelectSession={setActiveSessionId}
+              onStartQuiz={() => setDashboardTab("quiz")}
+              onGoToGenerate={() => setDashboardTab("generate")}
+            />
           )}
-        </main>
-      </div>
-    </div>
+
+          {dashboardTab === "quiz" && (
+            <QuizView
+              key={activeSession?.id ?? "empty"}
+              mcqs={activeSession?.studyPack.mcqs ?? []}
+              title={activeSession?.title}
+              onGoToGenerate={() => setDashboardTab("generate")}
+              onQuizSubmitted={handleQuizSubmitted}
+            />
+          )}
+        </div>
+      )}
+
+      {activeSection === "plugins" && <PluginsView />}
+
+      {activeSection === "settings" && (
+        <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-8">
+          <div>
+            <h1 className="text-2xl font-bold text-ink">
+              Settings
+            </h1>
+            <p className="mt-1 text-sm text-muted">
+              Manage your profile, appearance, notifications, integrations, and
+              AI backend status.
+            </p>
+          </div>
+          <SettingsView
+            health={health}
+            backendOnline={backendOnline}
+            onRefreshHealth={refreshHealth}
+            user={user}
+            onOpenPlugins={() => setActiveSection("plugins")}
+            onLogout={handleLogout}
+            isLoggingOut={isLoggingOut}
+          />
+        </div>
+      )}
+    </ResponsiveLayout>
   );
 }

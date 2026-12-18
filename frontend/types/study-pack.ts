@@ -112,6 +112,19 @@ export interface UploadPdfResponse {
   extracted_text: string;
   filename: string;
   character_count: number;
+  document_id: string;
+  ingestion_job_id: string;
+  ingestion_status: string;
+}
+
+export interface IngestionJobStatus {
+  id: string;
+  document_id: string;
+  status: "pending" | "processing" | "completed" | "failed" | string;
+  total_chunks: number;
+  processed_chunks: number;
+  failed_chunks: number;
+  error_message?: string | null;
 }
 
 export interface HealthResponse {

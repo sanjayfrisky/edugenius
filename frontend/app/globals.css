@@ -1,18 +1,131 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  --bg-main: #F4F5F2;
+  --bg-card: #FFFFFF;
+  --bg-secondary: #E8ECE8;
+  --accent-primary: #263D32;
+  --accent-primary-hover: #1D2F26;
+  --accent-primary-text: #263D32;
+  --text-primary: #202522;
+  --text-secondary: #69736D;
+  --border-default: #E2E6E1;
+  --border-strong: #CDD4CC;
+  --bg-success: #DCEBDD;
+  --text-success: #263D32;
+  --bg-subtle-accent: #E9E5F5;
+  --text-subtle-accent: #43385C;
+  --bg-warning: #F5EED8;
+  --text-warning: #6B5317;
+  --bg-error: #F9E6E6;
+  --text-error: #8F2B2B;
+  color-scheme: light;
+}
+
+.dark {
+  --bg-main: #141715;
+  --bg-card: #1C201E;
+  --bg-secondary: #252A27;
+  --accent-primary: #3A5A4A;
+  --accent-primary-hover: #476D5A;
+  --accent-primary-text: #8AB89F;
+  --text-primary: #F2F4F1;
+  --text-secondary: #9EA8A2;
+  --border-default: #2D3330;
+  --border-strong: #3C4440;
+  --bg-success: #1F3328;
+  --text-success: #A7D7B8;
+  --bg-subtle-accent: #2A2735;
+  --text-subtle-accent: #D4CCF0;
+  --bg-warning: #342B18;
+  --text-warning: #E5C97B;
+  --bg-error: #381F21;
+  --text-error: #F2A7A7;
+  color-scheme: dark;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-main: var(--bg-main);
+  --color-card: var(--bg-card);
+  --color-secondary: var(--bg-secondary);
+  --color-accent: var(--accent-primary);
+  --color-accent-hover: var(--accent-primary-hover);
+  --color-accent-ink: var(--accent-primary-text);
+  --color-ink: var(--text-primary);
+  --color-muted: var(--text-secondary);
+  --color-line: var(--border-default);
+  --color-line-strong: var(--border-strong);
+  --color-success-soft: var(--bg-success);
+  --color-success-ink: var(--text-success);
+  --color-lavender-soft: var(--bg-subtle-accent);
+  --color-lavender-ink: var(--text-subtle-accent);
+  --color-warning-soft: var(--bg-warning);
+  --color-warning-ink: var(--text-warning);
+  --color-error-soft: var(--bg-error);
+  --color-error-ink: var(--text-error);
   --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+html {
+  scroll-behavior: smooth;
+}
+
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--bg-main);
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+/* Clean SaaS card defaults */
+.saas-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: 1rem;
+  box-shadow: 0 1px 2px 0 rgb(32 37 34 / 0.04);
+  transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+}
+
+.dark .saas-card {
+  box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.35);
+}
+
+.saas-card-interactive:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 8px 22px -10px rgb(38 61 50 / 0.14), 0 2px 6px -2px rgb(32 37 34 / 0.05);
+}
+
+.dark .saas-card-interactive:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 10px 26px -10px rgb(0 0 0 / 0.55);
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgb(105 115 109 / 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(105 115 109 / 0.6);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgb(158 168 162 / 0.28);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgb(158 168 162 / 0.5);
 }

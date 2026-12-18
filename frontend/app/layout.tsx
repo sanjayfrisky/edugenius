@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { ThemeProvider } from "@/components/ThemeProvider";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -7,11 +8,26 @@ export const metadata: Metadata = {
     "Upload lecture PDFs or paste your syllabus to generate summary notes, 20 interactive MCQs, short-answer questions, glossary, and study order.",
 };
 
+const themeInitScript = `
+(function() {
+  try {
+    var stored = localStorage.getItem("edugenius_theme_v1");
+    var mode = (stored === "light" || stored === "dark" || stored === "system") ? stored : "system";
+    var isDark = mode === "dark" || (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.classList.toggle("dark", isDark);
+    document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+  } catch (e) {}
+})();
+`;
+
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="en" className="h-full antialiased">
-      <body className="min-h-full bg-slate-50 text-slate-900 font-sans">
-        {children}
+    <html lang="en" className="h-full antialiased" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+      </head>
+      <body className="min-h-full bg-main font-sans text-ink">
+        <ThemeProvider>{children}</ThemeProvider>
       </body>
     </html>
   );
