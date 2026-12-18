@@ -127,9 +127,11 @@ def validate_mcqs_node(state: MCQState) -> dict[str, Any]:
         attempts = state.get("generation_attempts", 0)
         if attempts < MAX_MCQ_GENERATION_ATTEMPTS:
             logger.info(
-                "MCQ Agent has %d valid unique questions; retrying for %d missing.",
+                "mcq_validation_repair attempt=%d valid_count=%d requested_count=%d max_attempts=%d reason=insufficient_valid_questions",
+                attempts,
                 len(validated),
                 20 - len(validated),
+                MAX_MCQ_GENERATION_ATTEMPTS,
             )
             return {"mcqs_data": validated, "mcq_error": None}
 
@@ -143,7 +145,14 @@ def validate_mcqs_node(state: MCQState) -> dict[str, Any]:
         attempts = state.get("generation_attempts", 0)
         existing = state.get("mcqs_data") or []
         if attempts < MAX_MCQ_GENERATION_ATTEMPTS:
-            logger.warning("MCQ output could not be parsed; retrying generation: %s", exc)
+            logger.warning(
+                "mcq_validation_repair attempt=%d valid_count=%d requested_count=%d max_attempts=%d reason=invalid_json error_type=%s",
+                attempts,
+                len(existing),
+                20 - len(existing),
+                MAX_MCQ_GENERATION_ATTEMPTS,
+                type(exc).__name__,
+            )
             return {"mcqs_data": existing, "mcq_error": None}
         error = f"MCQ Agent returned invalid output after {attempts} attempts: {exc}"
         logger.error("MCQ Generation Agent validation error: %s", error)

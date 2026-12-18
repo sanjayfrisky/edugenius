@@ -38,16 +38,9 @@ Use exactly this JSON structure:
 
 Requirements:
 1. Generate EXACTLY {question_count} NEW unique MCQs (no duplicate or reworded identical questions).
-2. Do not repeat or rephrase any question in the existing list below.
-3. Every MCQ must have four options: A, B, C, and D.
-4. Every MCQ must include the correct answer key ("A", "B", "C", or "D") and an explanation.
-5. Adapt question complexity and phrasing to {difficulty} level.
-6. Stay strictly grounded in the uploaded source material; do NOT invent facts.
-7. Return valid JSON only, with no extra text.
-
-EXISTING QUESTIONS TO AVOID:
-{previous_questions}
-
+2. Every MCQ must have four options (A, B, C, D), the correct answer key, and an explanation.
+3. Adapt question complexity and phrasing to {difficulty} level.
+{avoid_section}
 LECTURE CONTENT:
 {lecture_text}
 """
@@ -70,15 +63,17 @@ def generate_mcqs_node(state: MCQState) -> dict[str, Any]:
     if question_count == 0:
         return {"raw_response": None}
 
-    previous_questions = (
-        "\n".join(f"- {mcq['question']}" for mcq in existing_mcqs)
+    avoid_section = (
+        "\nEXISTING QUESTIONS TO AVOID (do not repeat or rephrase):\n"
+        + "\n".join(f"- {mcq['question']}" for mcq in existing_mcqs)
+        + "\n"
         if existing_mcqs
-        else "None. This is the initial set."
+        else ""
     )
     prompt = MCQ_PROMPT_TEMPLATE.format(
         difficulty=level,
         question_count=question_count,
-        previous_questions=previous_questions,
+        avoid_section=avoid_section,
         lecture_text=lecture_text[:MAX_LECTURE_CHARS],
     )
 
@@ -96,11 +91,12 @@ def generate_mcqs_node(state: MCQState) -> dict[str, Any]:
         stream_callback({"type": "agent_start", "agent": "Multiple-choice questions", "attempt": attempts})
         raw_response, error, provider = generate_response_with_callback(
             prompt,
-            5000,
+            4000,
             lambda event: stream_callback({**event, "agent": "Multiple-choice questions", "attempt": attempts}),
+            agent_name="mcq",
         )
     else:
-        raw_response, error, provider = generate_response(prompt, max_tokens=5000)
+        raw_response, error, provider = generate_response(prompt, max_tokens=4000, agent_name="mcq")
 
     if error or not raw_response:
         logger.error("MCQ Generation Agent provider failure: %s", error)

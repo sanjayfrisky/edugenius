@@ -7,3 +7,6 @@ class UploadPdfResponse(BaseModel):
     extracted_text: str
     filename: str
     character_count: int
+    document_id: str
+    ingestion_job_id: str
+    ingestion_status: str

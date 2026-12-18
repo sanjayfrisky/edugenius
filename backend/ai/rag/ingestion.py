@@ -8,6 +8,7 @@ from pypdf import PdfReader
 
 from backend.ai.rag.schemas import ExtractedPage, IngestedDocument, IngestionResult
 from backend.ai.rag.text_cleaner import clean_page_text
+from backend.core.tracing import trace_operation
 from backend.db.client import get_user_storage_client
 from backend.db.crud import (
     create_ingestion_job,
@@ -151,54 +152,66 @@ def ingest_document(
     else:
         job_id = existing_job_id
 
-    try:
-        raw_bytes = (
-            file_bytes
-            if file_bytes is not None
-            else download_pdf_from_storage(authenticated_user, doc_row["file_path"])
-        )
-        validate_pdf_file(
-            raw_bytes,
-            filename=doc_row.get("file_name"),
-            content_type="application/pdf",
-        )
-        pages = extract_pdf_pages(raw_bytes)
-        total_chars = sum(page.char_count for page in pages)
+    with trace_operation(
+        "rag_document_ingestion",
+        run_type="tool",
+        inputs={"document_id": document_id, "has_inline_bytes": file_bytes is not None},
+    ) as span:
+        try:
+            raw_bytes = (
+                file_bytes
+                if file_bytes is not None
+                else download_pdf_from_storage(authenticated_user, doc_row["file_path"])
+            )
+            validate_pdf_file(
+                raw_bytes,
+                filename=doc_row.get("file_name"),
+                content_type="application/pdf",
+            )
+            pages = extract_pdf_pages(raw_bytes)
+            total_chars = sum(page.char_count for page in pages)
 
-        ingested = IngestedDocument(
-            document_id=str(doc_row["id"]),
-            user_id=str(doc_row["user_id"]),
-            title=str(doc_row.get("title") or doc_row.get("file_name") or "Untitled"),
-            file_name=str(doc_row.get("file_name") or "document.pdf"),
-            file_path=str(doc_row.get("file_path") or ""),
-            total_pages=len(pages),
-            total_characters=total_chars,
-            pages=pages,
-        )
+            ingested = IngestedDocument(
+                document_id=str(doc_row["id"]),
+                user_id=str(doc_row["user_id"]),
+                title=str(doc_row.get("title") or doc_row.get("file_name") or "Untitled"),
+                file_name=str(doc_row.get("file_name") or "document.pdf"),
+                file_path=str(doc_row.get("file_path") or ""),
+                total_pages=len(pages),
+                total_characters=total_chars,
+                pages=pages,
+            )
 
-        logger.info(
-            "Document %s ingested (job=%s, pages=%d, chars=%d).",
-            document_id,
-            job_id,
-            ingested.total_pages,
-            ingested.total_characters,
-        )
+            logger.info(
+                "Document %s ingested (job=%s, pages=%d, chars=%d).",
+                document_id,
+                job_id,
+                ingested.total_pages,
+                ingested.total_characters,
+            )
+            span.set_outputs(
+                {
+                    "job_id": job_id,
+                    "total_pages": ingested.total_pages,
+                    "total_characters": ingested.total_characters,
+                }
+            )
 
-        return IngestionResult(
-            job_id=job_id,
-            status="processing",
-            document=ingested,
-        )
-    except Exception as exc:
-        update_ingestion_job(
-            authenticated_user,
-            job_id=job_id,
-            updates={
-                "status": "failed",
-                "error_message": str(exc),
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        if isinstance(exc, DocumentIngestionError):
-            raise
-        raise DocumentIngestionError(f"Ingestion failed: {exc}", status_code=500) from exc
+            return IngestionResult(
+                job_id=job_id,
+                status="processing",
+                document=ingested,
+            )
+        except Exception as exc:
+            update_ingestion_job(
+                authenticated_user,
+                job_id=job_id,
+                updates={
+                    "status": "failed",
+                    "error_message": str(exc),
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            if isinstance(exc, DocumentIngestionError):
+                raise
+            raise DocumentIngestionError(f"Ingestion failed: {exc}", status_code=500) from exc

@@ -22,7 +22,7 @@ _DEFAULT_CORS_ORIGINS = [
 _PROVIDER_ENV_MAP = (
     ("Gemini", "GEMINI_API_KEY"),
     ("Groq", "GROQ_API_KEY"),
-    ("Mistral", "MISTRAL_API_KEY"),
+    ("OpenRouter", "OPENROUTER_API_KEY"),
 )
 
 
@@ -53,7 +53,11 @@ class Settings:
     supabase_jwt_audience: str
     gemini_api_key: str
     groq_api_key: str
-    mistral_api_key: str
+    openrouter_api_key: str = ""
+    openrouter_model: str = "nvidia/nemotron-3-super-120b-a12b:free"
+    mistral_api_key: str = ""
+    langsmith_tracing: bool = False
+    langsmith_project: str = "edugenius-ai"
 
     @property
     def configured_providers(self) -> list[str]:
@@ -82,6 +86,8 @@ def get_settings() -> Settings:
         "NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY",
         "NEXT_PUBLIC_SUPABASE_ANON_KEY",
     )
+    langsmith_flag = _first_env("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", default="false").lower()
+    langsmith_key = _first_env("LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
     return Settings(
         cors_origins=tuple(_DEFAULT_CORS_ORIGINS + extra_origins),
         supabase_url=supabase_url,
@@ -89,5 +95,9 @@ def get_settings() -> Settings:
         supabase_jwt_audience=_first_env("SUPABASE_JWT_AUDIENCE", default="authenticated"),
         gemini_api_key=_first_env("GEMINI_API_KEY"),
         groq_api_key=_first_env("GROQ_API_KEY"),
+        openrouter_api_key=_first_env("OPENROUTER_API_KEY"),
+        openrouter_model=_first_env("OPENROUTER_MODEL", default="nvidia/nemotron-3-super-120b-a12b:free"),
         mistral_api_key=_first_env("MISTRAL_API_KEY"),
+        langsmith_tracing=langsmith_flag in {"1", "true", "yes", "on"} and bool(langsmith_key),
+        langsmith_project=_first_env("LANGSMITH_PROJECT", default="edugenius-ai"),
     )

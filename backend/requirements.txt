@@ -7,3 +7,4 @@ PyJWT[crypto]>=2.9
 supabase>=2.0
 
 langgraph>=0.2
+langchain-mistralai>=1.2.0,<2.0

@@ -1,7 +1,8 @@
 """Study pack generation endpoint."""
 
 from queue import Queue
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Thread
+from contextvars import copy_context
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -16,9 +17,14 @@ from backend.models.study_pack import (
 from backend.utils.sse import encode_sse
 
 router = APIRouter()
+_STUDY_PACK_STREAM_SLOTS = BoundedSemaphore(4)
 
 
 def _stream_study_pack(lecture_text: str, difficulty: str):
+    if not _STUDY_PACK_STREAM_SLOTS.acquire(blocking=False):
+        yield encode_sse({"type": "error", "error": "Study-pack streaming is busy. Please try again shortly."})
+        return
+
     events: Queue[dict | None] = Queue()
     cancelled = Event()
 
@@ -52,8 +58,16 @@ def _stream_study_pack(lecture_text: str, difficulty: str):
             events.put({"type": "error", "error": "Study pack generation failed."})
         finally:
             events.put(None)
+            _STUDY_PACK_STREAM_SLOTS.release()
 
-    Thread(target=run_generation, name="study-pack-stream", daemon=True).start()
+    context = copy_context()
+    worker = Thread(target=context.run, args=(run_generation,), name="study-pack-stream", daemon=True)
+    try:
+        worker.start()
+    except Exception:
+        _STUDY_PACK_STREAM_SLOTS.release()
+        yield encode_sse({"type": "error", "error": "Study-pack streaming could not be started."})
+        return
     try:
         while True:
             event = events.get()

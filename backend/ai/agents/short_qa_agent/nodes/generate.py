@@ -30,8 +30,6 @@ Use exactly this JSON structure:
 Requirements:
 1. Generate EXACTLY 5 unique two-mark short-answer questions with clear, concise model answers.
 2. Adapt question complexity and phrasing to {difficulty} level.
-3. Stay strictly grounded in the uploaded source material; do NOT invent facts.
-4. Return valid JSON only, with no extra text.
 
 LECTURE CONTENT:
 {lecture_text}
@@ -63,11 +61,12 @@ def generate_short_qa_node(state: ShortQAState) -> dict[str, Any]:
         stream_callback({"type": "agent_start", "agent": "Short-answer questions"})
         raw_response, error, provider = generate_response_with_callback(
             prompt,
-            2000,
+            1500,
             lambda event: stream_callback({**event, "agent": "Short-answer questions"}),
+            agent_name="short_qa",
         )
     else:
-        raw_response, error, provider = generate_response(prompt, max_tokens=2000)
+        raw_response, error, provider = generate_response(prompt, max_tokens=1500, agent_name="short_qa")
 
     if error or not raw_response:
         logger.error("Two-Mark Q&A Agent provider failure: %s", error)

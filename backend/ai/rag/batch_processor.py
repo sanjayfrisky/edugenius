@@ -3,10 +3,11 @@
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from backend.ai.rag.embeddings import EMBEDDING_MODEL, embed_text
+from backend.ai.rag.embeddings import EMBEDDING_MODEL, embed_text, embed_texts
 from backend.ai.rag.schemas import DocumentChunk
 from backend.db.crud import fetch_document_chunk_hashes, update_ingestion_job
 from backend.ai.rag.vector_store import store_chunk_batch
+from backend.utils.performance import measure_stage
 
 DEFAULT_BATCH_SIZE = 20
 DEFAULT_BATCH_RETRIES = 3
@@ -24,6 +25,7 @@ def process_chunk_batches(
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_retries: int = DEFAULT_BATCH_RETRIES,
     embed_fn: Callable[..., list[float]] = embed_text,
+    embed_batch_fn: Callable[..., list[list[float]]] | None = None,
     existing_hashes_fn: Callable[..., set[str]] = fetch_document_chunk_hashes,
     insert_fn: Callable[..., list[dict[str, Any]]] = store_chunk_batch,
     update_fn: Callable[..., Any] = update_ingestion_job,
@@ -62,12 +64,28 @@ def process_chunk_batches(
     for offset in range(0, len(pending), batch_size):
         batch = pending[offset : offset + batch_size]
         error_message = None
+        vectors: list[list[float]] | None = None
         for attempt in range(max_retries):
             try:
-                vectors = [
-                    embed_fn(chunk.content, task_type="RETRIEVAL_DOCUMENT")
-                    for chunk in batch
-                ]
+                if vectors is None:
+                    with measure_stage("embedding_generation", provider="Gemini", model=EMBEDDING_MODEL):
+                        if embed_batch_fn is not None:
+                            vectors = embed_batch_fn(
+                                [chunk.content for chunk in batch],
+                                task_type="RETRIEVAL_DOCUMENT",
+                                document_id=document_id,
+                            )
+                        elif embed_fn is embed_text:
+                            vectors = embed_texts(
+                                [chunk.content for chunk in batch],
+                                task_type="RETRIEVAL_DOCUMENT",
+                                document_id=document_id,
+                            )
+                        else:
+                            vectors = [
+                                embed_fn(chunk.content, task_type="RETRIEVAL_DOCUMENT")
+                                for chunk in batch
+                            ]
                 if len(vectors) != len(batch) or any(len(vector) != 768 for vector in vectors):
                     raise ValueError("Embedding response count or vector dimensions are invalid.")
                 records = [
@@ -78,7 +96,8 @@ def process_chunk_batches(
                     }
                     for chunk, vector in zip(batch, vectors)
                 ]
-                insert_fn(authenticated_user, records)
+                with measure_stage("supabase_storage"):
+                    insert_fn(authenticated_user, records)
                 processed += len(batch)
                 update_fn(
                     authenticated_user,

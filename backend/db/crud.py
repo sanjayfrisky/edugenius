@@ -53,6 +53,36 @@ def fetch_uploaded_documents(authenticated_user: Any) -> list[dict[str, Any]]:
     )
 
 
+def create_study_document(
+    authenticated_user: Any,
+    *,
+    title: str,
+    file_name: str,
+    file_path: str,
+) -> dict[str, Any]:
+    """Create an owned document row using the caller's RLS-scoped session."""
+    client = get_user_supabase_client(authenticated_user)
+    payload = {
+        Columns.USER_ID: authenticated_user.user_id,
+        "title": title,
+        "file_name": file_name,
+        "file_path": file_path,
+    }
+    rows = _run_query(client.table(Tables.STUDY_DOCUMENTS).insert(payload).select("*"))
+    return rows[0]
+
+
+def delete_study_document(authenticated_user: Any, document_id: str) -> None:
+    """Delete an owned document row when upload setup cannot be completed."""
+    client = get_user_supabase_client(authenticated_user)
+    _run_query(
+        client.table(Tables.STUDY_DOCUMENTS)
+        .delete()
+        .eq(Columns.ID, document_id)
+        .eq(Columns.USER_ID, authenticated_user.user_id)
+    )
+
+
 def fetch_generated_study_packs(authenticated_user: Any) -> list[dict[str, Any]]:
     client = get_user_supabase_client(authenticated_user)
     return _run_query(

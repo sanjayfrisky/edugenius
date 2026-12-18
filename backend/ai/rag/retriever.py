@@ -4,7 +4,9 @@ from typing import Any, Callable
 
 from backend.ai.rag.embeddings import EMBEDDING_DIMENSIONS, embed_text
 from backend.ai.rag.schemas import RetrievedChunk
+from backend.core.tracing import trace_operation
 from backend.db.client import get_user_supabase_client
+from backend.utils.performance import measure_stage
 
 MATCH_CHUNKS_RPC = "match_document_chunks"
 DEFAULT_TOP_K = 5
@@ -43,23 +45,37 @@ def retrieve_chunks(
     if not -1.0 <= similarity_threshold <= 1.0:
         raise ValueError("similarity_threshold must be between -1 and 1")
 
-    try:
-        vector = embedding_fn(query.strip(), task_type="RETRIEVAL_QUERY")
-    except Exception as exc:
-        raise RetrievalError("Could not embed the search query.") from exc
-    if len(vector) != EMBEDDING_DIMENSIONS:
-        raise RetrievalError(f"Query embedding must contain {EMBEDDING_DIMENSIONS} values.")
+    with trace_operation(
+        "rag_retrieve_chunks",
+        run_type="retriever",
+        inputs={
+            "query": query.strip(),
+            "top_k": top_k,
+            "similarity_threshold": similarity_threshold,
+            "document_id": document_id,
+        },
+    ) as span:
+        try:
+            with measure_stage("embedding_generation", provider="Gemini", model="gemini-embedding-001"):
+                vector = embedding_fn(query.strip(), task_type="RETRIEVAL_QUERY")
+        except Exception as exc:
+            raise RetrievalError("Could not embed the search query.") from exc
+        if len(vector) != EMBEDDING_DIMENSIONS:
+            raise RetrievalError(f"Query embedding must contain {EMBEDDING_DIMENSIONS} values.")
 
-    params: dict[str, Any] = {
-        "query_embedding": vector,
-        "match_count": top_k,
-        "similarity_threshold": similarity_threshold,
-        "filter_document_id": document_id,
-    }
-    try:
-        rows = rpc_fn(authenticated_user, params)
-        return [RetrievedChunk.model_validate(row) for row in rows]
-    except Exception as exc:
-        if isinstance(exc, RetrievalError):
-            raise
-        raise RetrievalError("Semantic retrieval failed.") from exc
+        params: dict[str, Any] = {
+            "query_embedding": vector,
+            "match_count": top_k,
+            "similarity_threshold": similarity_threshold,
+            "filter_document_id": document_id,
+        }
+        try:
+            with measure_stage("supabase_retrieval"):
+                rows = rpc_fn(authenticated_user, params)
+            chunks = [RetrievedChunk.model_validate(row) for row in rows]
+            span.set_outputs({"chunk_count": len(chunks)})
+            return chunks
+        except Exception as exc:
+            if isinstance(exc, RetrievalError):
+                raise
+            raise RetrievalError("Semantic retrieval failed.") from exc
