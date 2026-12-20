@@ -21,6 +21,8 @@ const DIFFICULTIES: DifficultyLevel[] = [
   "Advanced",
 ];
 
+const MAX_TEXTAREA_HEIGHT_PX = 144; // ~6 rows
+
 export default function ChatInput({
   difficulty,
   onChangeDifficulty,
@@ -58,7 +60,7 @@ export default function ChatInput({
     setInput(e.target.value);
     const el = e.target;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT_PX)}px`;
   };
 
   const handleFileSelected = async (
@@ -71,92 +73,105 @@ export default function ChatInput({
   };
 
   return (
-    <div className="border-t border-line bg-card px-3 py-3 sm:px-6">
-      <div className="mx-auto max-w-3xl space-y-2">
-        {/* Difficulty Selector Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="font-medium text-muted">Difficulty:</span>
-            {DIFFICULTIES.map((level) => (
-              <button
-                key={level}
-                type="button"
-                onClick={() => onChangeDifficulty(level)}
-                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                  difficulty === level
-                    ? "bg-accent text-white shadow-xs"
-                    : "bg-secondary text-muted hover:text-ink"
-                }`}
-              >
-                {level}
-              </button>
-            ))}
-          </div>
-          {isUploadingPdf && (
-            <span className="inline-flex items-center gap-1.5 text-accent-ink">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              Extracting PDF...
-            </span>
-          )}
-        </div>
-
+    <div className="shrink-0 px-6 pb-4 pt-2 sm:px-8">
+      <div className="mx-auto max-w-[1100px]">
         <form
           onSubmit={handleSubmit}
-          className="flex w-full items-end gap-2 rounded-2xl border border-line bg-main p-2 shadow-xs transition focus-within:border-accent focus-within:bg-card focus-within:ring-2 focus-within:ring-accent/15"
+          className="rounded-2xl border border-line bg-card p-3 shadow-[var(--card-shadow)] transition duration-150 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15"
         >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,application/pdf"
-            onChange={handleFileSelected}
-            className="hidden"
-          />
+          {/* Top bar: Segmented difficulty selector + upload status */}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
+            <div
+              role="radiogroup"
+              aria-label="Explanation difficulty"
+              className="inline-flex items-center gap-1 rounded-lg bg-secondary p-0.5"
+            >
+              {DIFFICULTIES.map((level) => {
+                const selected = difficulty === level;
+                return (
+                  <button
+                    key={level}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => onChangeDifficulty(level)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold transition duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                      selected
+                        ? "bg-accent text-on-primary shadow-xs"
+                        : "text-muted hover:text-ink"
+                    }`}
+                  >
+                    {level}
+                  </button>
+                );
+              })}
+            </div>
 
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={isUploadingPdf || isSending}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted transition hover:bg-secondary hover:text-ink disabled:opacity-50"
-            title="Attach lecture PDF"
-            aria-label="Attach PDF"
-          >
-            {isUploadingPdf ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Paperclip className="h-4 w-4" />
+            {isUploadingPdf && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-accent-ink">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Uploading &amp; extracting PDF...
+              </span>
             )}
-          </button>
+          </div>
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={input}
-            onChange={handleTextareaChange}
-            onKeyDown={handleKeyDown}
-            placeholder="Ask a study question or attach a lecture PDF..."
-            className="max-h-40 min-h-[36px] min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm text-ink placeholder:text-muted focus:outline-none"
-          />
+          {/* Input row: Attach PDF + Auto-growing textarea + Send/Stop */}
+          <div className="flex items-end gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,application/pdf"
+              onChange={handleFileSelected}
+              className="hidden"
+            />
 
-          {isSending ? (
             <button
               type="button"
-              onClick={onStopGeneration}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-error-soft text-error-ink shadow-xs transition hover:opacity-90"
-              aria-label="Stop generation"
-              title="Stop generating"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isUploadingPdf || isSending}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-muted transition duration-150 hover:bg-secondary hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50"
+              title="Attach lecture PDF"
+              aria-label="Attach PDF"
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
+              {isUploadingPdf ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Paperclip className="h-4 w-4" />
+              )}
             </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={!input.trim()}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent text-white shadow-xs transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
-              aria-label="Send message"
-            >
-              <Send className="h-4 w-4" />
-            </button>
-          )}
+
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={input}
+              onChange={handleTextareaChange}
+              onKeyDown={handleKeyDown}
+              placeholder="Ask a study question or attach a lecture PDF..."
+              aria-label="Chat message"
+              className="max-h-[144px] min-h-[36px] min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm leading-relaxed text-ink placeholder:text-muted focus:outline-none"
+            />
+
+            {isSending ? (
+              <button
+                type="button"
+                onClick={onStopGeneration}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-error-soft text-error-ink shadow-xs transition duration-150 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                aria-label="Stop generation"
+                title="Stop generating"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent text-on-primary shadow-xs transition duration-150 hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-40"
+                aria-label="Send message"
+              >
+                <Send className="h-4 w-4" />
+              </button>
+            )}
+          </div>
         </form>
       </div>
     </div>

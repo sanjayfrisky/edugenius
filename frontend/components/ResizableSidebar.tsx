@@ -2,15 +2,16 @@
 
 import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
-const DEFAULT_SIDEBAR_WIDTH = 320;
+const DEFAULT_SIDEBAR_WIDTH = 270;
 const MIN_SIDEBAR_WIDTH = 240;
-const MAX_SIDEBAR_WIDTH = 420;
-const STORAGE_KEY = "edugenius_sidebar_width_v1";
+const MAX_SIDEBAR_WIDTH = 380;
+const STORAGE_KEY = "edugenius_sidebar_width_v2";
 
 interface ResizableSidebarProps {
   children: ReactNode;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  collapsed?: boolean;
   defaultWidth?: number;
   minWidth?: number;
   maxWidth?: number;
@@ -21,6 +22,7 @@ export default function ResizableSidebar({
   children,
   mobileOpen,
   onCloseMobile,
+  collapsed = false,
   defaultWidth = DEFAULT_SIDEBAR_WIDTH,
   minWidth = MIN_SIDEBAR_WIDTH,
   maxWidth = MAX_SIDEBAR_WIDTH,
@@ -134,48 +136,50 @@ export default function ResizableSidebar({
   return (
     <>
       {/* Desktop Resizable Sidebar */}
-      <aside
-        ref={asideRef}
-        style={{ width: `${width}px` }}
-        className="relative hidden shrink-0 border-r border-line bg-card lg:sticky lg:top-16 lg:flex lg:h-[calc(100vh-4rem)] lg:flex-col"
-      >
-        <div className="flex h-full w-full flex-col overflow-hidden">
-          {children}
-        </div>
-
-        {/* Draggable Vertical Divider */}
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize sidebar"
-          aria-valuemin={minWidth}
-          aria-valuemax={maxWidth}
-          aria-valuenow={Math.round(width)}
-          tabIndex={0}
-          onMouseDown={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDoubleClick={() => {
-            const reset = clampWidth(defaultWidth);
-            setWidth(reset);
-            persistWidth(reset);
-          }}
-          onKeyDown={handleDividerKeyDown}
-          title="Drag to resize sidebar (double-click to reset)"
-          className={`group absolute -right-1 top-0 z-20 flex h-full w-2 cursor-col-resize items-center justify-center focus:outline-none ${
-            isDragging ? "bg-accent/15" : ""
-          }`}
+      {!collapsed && (
+        <aside
+          ref={asideRef}
+          style={{ width: `${width}px` }}
+          className="relative hidden shrink-0 border-r border-line bg-card transition-[width] duration-150 lg:flex lg:h-full lg:flex-col"
         >
-          <span
-            className={`h-full w-0.5 transition-colors duration-150 ${
-              isDragging
-                ? "bg-accent"
-                : "bg-transparent group-hover:bg-accent/60 group-focus-visible:bg-accent"
+          <div className="flex h-full w-full flex-col overflow-hidden">
+            {children}
+          </div>
+
+          {/* Draggable Vertical Divider */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar"
+            aria-valuemin={minWidth}
+            aria-valuemax={maxWidth}
+            aria-valuenow={Math.round(width)}
+            tabIndex={0}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDoubleClick={() => {
+              const reset = clampWidth(defaultWidth);
+              setWidth(reset);
+              persistWidth(reset);
+            }}
+            onKeyDown={handleDividerKeyDown}
+            title="Drag to resize sidebar (double-click to reset)"
+            className={`group absolute -right-1 top-0 z-20 flex h-full w-2 cursor-col-resize items-center justify-center focus:outline-none ${
+              isDragging ? "bg-accent/15" : ""
             }`}
-          />
-        </div>
-      </aside>
+          >
+            <span
+              className={`h-full w-0.5 transition-colors duration-150 ${
+                isDragging
+                  ? "bg-accent"
+                  : "bg-transparent group-hover:bg-accent/60 group-focus-visible:bg-accent"
+              }`}
+            />
+          </div>
+        </aside>
+      )}
 
       {/* Mobile & Tablet Slide-in Navigation Drawer */}
       <div

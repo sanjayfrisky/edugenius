@@ -86,6 +86,29 @@ export async function getIngestionJobStatusApi(jobId: string): Promise<Ingestion
   return response.json();
 }
 
+export async function getLatestIngestionJobForDocumentApi(
+  documentId: string
+): Promise<IngestionJobStatus | null> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(
+    `${API_BASE_URL}/api/ingestion/documents/${encodeURIComponent(documentId)}/latest-job`,
+    { headers: authHeaders, cache: "no-store" }
+  );
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await parseErrorMessage(response));
+  return response.json();
+}
+
+export async function retryIngestionJobApi(jobId: string): Promise<IngestionJobStatus> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(
+    `${API_BASE_URL}/api/ingestion/retry/${encodeURIComponent(jobId)}`,
+    { method: "POST", headers: authHeaders }
+  );
+  if (!response.ok) throw new Error(await parseErrorMessage(response));
+  return response.json();
+}
+
 export async function waitForIngestionJob(
   jobId: string,
   onUpdate: (status: IngestionJobStatus) => void,

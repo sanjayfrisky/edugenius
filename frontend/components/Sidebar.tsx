@@ -135,8 +135,8 @@ export default function Sidebar({
           <div className="flex items-center gap-2 text-xs font-medium">
             {backendOnline === true ? (
               <>
-                <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                <span className="text-emerald-300">FastAPI Backend Online</span>
+                <CheckCircle2 className="h-4 w-4 text-accent-ink" />
+                <span className="text-ink">FastAPI Backend Online</span>
               </>
             ) : backendOnline === false ? (
               <>

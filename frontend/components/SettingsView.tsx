@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import {
   Bell,
   CheckCircle2,
+  Download,
   Loader2,
   LogOut,
   Palette,
@@ -12,12 +13,15 @@ import {
   Server,
   Shield,
   ShieldCheck,
+  Trash2,
   User,
   WifiOff,
 } from "lucide-react";
 import ThemeToggle from "@/components/ThemeToggle";
+import { ThemeIntensity, useTheme } from "@/components/ThemeProvider";
+import { useToast } from "@/components/ToastProvider";
 import { createClient } from "@/lib/supabase/client";
-import { HealthResponse } from "@/types/study-pack";
+import { Conversation, HealthResponse } from "@/types/study-pack";
 
 interface SettingsViewProps {
   health: HealthResponse | null;
@@ -28,6 +32,8 @@ interface SettingsViewProps {
     fullName: string;
     email: string;
   };
+  conversations?: Conversation[];
+  onClearLocalData?: () => void;
   onOpenPlugins?: () => void;
   onLogout?: () => void;
   isLoggingOut?: boolean;
@@ -40,6 +46,8 @@ export default function SettingsView({
   backendOnline,
   onRefreshHealth,
   user,
+  conversations = [],
+  onClearLocalData,
   onOpenPlugins,
   onLogout,
   isLoggingOut = false,
@@ -47,11 +55,14 @@ export default function SettingsView({
   const apiUrl =
     process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
+  const { intensity, setIntensity } = useTheme();
+  const { showToast } = useToast();
   const [displayName, setDisplayName] = useState(user?.fullName ?? "");
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileStatus, setProfileStatus] = useState<string | null>(null);
   const [studyReminders, setStudyReminders] = useState(true);
   const [productUpdates, setProductUpdates] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -185,7 +196,7 @@ export default function SettingsView({
                 <button
                   type="submit"
                   disabled={savingProfile || !displayName.trim()}
-                  className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:opacity-50"
+                  className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-on-primary transition hover:bg-accent-hover disabled:opacity-50"
                 >
                   {savingProfile && (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -198,11 +209,11 @@ export default function SettingsView({
         </section>
       )}
 
-      {/* Appearance Settings */}
-      <section className="saas-card p-6">
+      {/* Appearance & Theme Intensity */}
+      <section className="saas-card space-y-5 p-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-lavender-soft text-lavender-ink">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent-tint text-highlight">
               <Palette className="h-5 w-5" />
             </div>
             <div>
@@ -216,6 +227,107 @@ export default function SettingsView({
           </div>
 
           <ThemeToggle variant="segmented" />
+        </div>
+
+        <div className="flex flex-col gap-3 border-t border-line pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <p className="text-sm font-medium text-ink">Theme Intensity</p>
+            <p className="text-xs text-muted">
+              Adjust ambient aubergine glow and perspective grid contrast.
+            </p>
+          </div>
+          <div
+            role="radiogroup"
+            aria-label="Theme intensity"
+            className="inline-flex gap-1 rounded-xl border border-line bg-secondary p-1"
+          >
+            {(["subtle", "balanced", "vivid"] as ThemeIntensity[]).map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                role="radio"
+                aria-checked={intensity === lvl}
+                onClick={() => setIntensity(lvl)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize transition ${
+                  intensity === lvl
+                    ? "bg-card text-ink shadow-xs"
+                    : "text-muted hover:text-ink"
+                }`}
+              >
+                {lvl}
+              </button>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Export Chat & Local Data Management */}
+      <section className="saas-card p-6">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-ink">
+              Conversation Export &amp; Workspace Data
+            </h2>
+            <p className="text-xs text-muted">
+              Export your real chat history ({conversations.length}{" "}
+              {conversations.length === 1 ? "conversation" : "conversations"}) or clear local study cache.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={conversations.length === 0}
+              onClick={() => {
+                const payload = JSON.stringify(conversations, null, 2);
+                const blob = new Blob([payload], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "edugenius_conversations.json";
+                a.click();
+                URL.revokeObjectURL(url);
+                showToast("Exported conversations to JSON.", "success");
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-card px-3.5 py-2 text-xs font-semibold text-ink transition hover:bg-secondary disabled:opacity-40"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export Chat JSON
+            </button>
+
+            {onClearLocalData && !confirmClear && (
+              <button
+                type="button"
+                onClick={() => setConfirmClear(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-card px-3.5 py-2 text-xs font-semibold text-error-ink transition hover:bg-error-soft"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear Local Data
+              </button>
+            )}
+
+            {onClearLocalData && confirmClear && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearLocalData();
+                    setConfirmClear(false);
+                    showToast("Cleared local study packs and quiz history.", "info");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl bg-error-soft px-3 py-2 text-xs font-semibold text-error-ink"
+                >
+                  Confirm Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="rounded-xl border border-line px-3 py-2 text-xs text-muted hover:text-ink"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </section>
 

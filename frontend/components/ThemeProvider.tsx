@@ -11,13 +11,17 @@ import {
 
 export type ThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
+export type ThemeIntensity = "subtle" | "balanced" | "vivid";
 
 const THEME_STORAGE_KEY = "edugenius_theme_v1";
+const INTENSITY_STORAGE_KEY = "edugenius_theme_intensity_v1";
 
 interface ThemeContextValue {
   theme: ThemeMode;
   resolvedTheme: ResolvedTheme;
+  intensity: ThemeIntensity;
   setTheme: (nextTheme: ThemeMode) => void;
+  setIntensity: (nextIntensity: ThemeIntensity) => void;
   toggleTheme: () => void;
 }
 
@@ -38,26 +42,42 @@ function applyThemeToDocument(mode: ThemeMode): ResolvedTheme {
   return resolved;
 }
 
+function applyIntensityToDocument(level: ThemeIntensity) {
+  document.documentElement.dataset.themeIntensity = level;
+}
+
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setThemeState] = useState<ThemeMode>("system");
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>("light");
+  const [theme, setThemeState] = useState<ThemeMode>("dark");
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>("dark");
+  const [intensity, setIntensityState] = useState<ThemeIntensity>("balanced");
 
   // Sync initial theme from localStorage after mount without blocking SSR
   useEffect(() => {
     let active = true;
     Promise.resolve().then(() => {
       if (!active) return;
-      let stored: ThemeMode = "system";
+      let stored: ThemeMode = "dark";
+      let storedIntensity: ThemeIntensity = "balanced";
       try {
         const raw = localStorage.getItem(THEME_STORAGE_KEY);
         if (raw === "light" || raw === "dark" || raw === "system") {
           stored = raw;
+        }
+        const rawIntensity = localStorage.getItem(INTENSITY_STORAGE_KEY);
+        if (
+          rawIntensity === "subtle" ||
+          rawIntensity === "balanced" ||
+          rawIntensity === "vivid"
+        ) {
+          storedIntensity = rawIntensity;
         }
       } catch {
         // Ignore storage errors
       }
       setThemeState(stored);
       setResolvedTheme(applyThemeToDocument(stored));
+      setIntensityState(storedIntensity);
+      applyIntensityToDocument(storedIntensity);
     });
 
     return () => {
@@ -87,13 +107,23 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     setResolvedTheme(applyThemeToDocument(nextTheme));
   }, []);
 
+  const setIntensity = useCallback((nextIntensity: ThemeIntensity) => {
+    setIntensityState(nextIntensity);
+    try {
+      localStorage.setItem(INTENSITY_STORAGE_KEY, nextIntensity);
+    } catch {
+      // Ignore storage quota errors
+    }
+    applyIntensityToDocument(nextIntensity);
+  }, []);
+
   const toggleTheme = useCallback(() => {
     setTheme(resolvedTheme === "dark" ? "light" : "dark");
   }, [resolvedTheme, setTheme]);
 
   return (
     <ThemeContext.Provider
-      value={{ theme, resolvedTheme, setTheme, toggleTheme }}
+      value={{ theme, resolvedTheme, intensity, setTheme, setIntensity, toggleTheme }}
     >
       {children}
     </ThemeContext.Provider>

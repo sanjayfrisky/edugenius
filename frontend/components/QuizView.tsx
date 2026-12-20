@@ -13,11 +13,20 @@ import {
 import { EmptyState } from "@/components/LoadingIndicator";
 import { MCQItem } from "@/types/study-pack";
 
+interface QuizSubmissionSummary {
+  answeredCount: number;
+  score: number;
+  total: number;
+  percentage: number;
+  weakTopics: string[];
+  strongTopics: string[];
+}
+
 interface QuizViewProps {
   mcqs: MCQItem[];
   title?: string;
   onGoToGenerate: () => void;
-  onQuizSubmitted?: (answeredCount: number) => void;
+  onQuizSubmitted?: (summary: QuizSubmissionSummary) => void;
 }
 
 export default function QuizView({
@@ -43,7 +52,7 @@ export default function QuizView({
           <button
             type="button"
             onClick={onGoToGenerate}
-            className="inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-accent-hover"
+            className="inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-on-primary shadow-xs transition hover:bg-accent-hover"
           >
             <Sparkles className="h-4 w-4" />
             Generate Study Guide
@@ -283,9 +292,26 @@ export default function QuizView({
             type="button"
             onClick={() => {
               setSubmitted(true);
-              onQuizSubmitted?.(answeredCount || mcqs.length);
+              const weakTopics: string[] = [];
+              const strongTopics: string[] = [];
+              mcqs.forEach((q, idx) => {
+                const label = q.question.replace(/\s+/g, " ").trim().slice(0, 64);
+                if (selectedAnswers[idx] === q.answer) {
+                  if (strongTopics.length < 3) strongTopics.push(label);
+                } else {
+                  if (weakTopics.length < 3) weakTopics.push(label);
+                }
+              });
+              onQuizSubmitted?.({
+                answeredCount: answeredCount || mcqs.length,
+                score,
+                total: mcqs.length,
+                percentage: Number(percentage),
+                weakTopics,
+                strongTopics,
+              });
             }}
-            className="inline-flex items-center gap-2 rounded-xl bg-accent px-6 py-3 text-sm font-semibold text-white shadow-xs hover:bg-accent-hover"
+            className="inline-flex items-center gap-2 rounded-xl bg-accent px-6 py-3 text-sm font-semibold text-on-primary shadow-xs hover:bg-accent-hover"
           >
             <ClipboardCheck className="h-4 w-4" />
             Submit Quiz

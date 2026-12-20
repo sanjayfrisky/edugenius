@@ -5,9 +5,13 @@ import { ThemeMode, useTheme } from "@/components/ThemeProvider";
 
 interface ThemeToggleProps {
   variant?: "icon" | "segmented";
+  onPrimary?: boolean;
 }
 
-export default function ThemeToggle({ variant = "icon" }: ThemeToggleProps) {
+export default function ThemeToggle({
+  variant = "icon",
+  onPrimary = false,
+}: ThemeToggleProps) {
   const { theme, resolvedTheme, setTheme, toggleTheme } = useTheme();
 
   if (variant === "icon") {
@@ -18,7 +22,11 @@ export default function ThemeToggle({ variant = "icon" }: ThemeToggleProps) {
         onClick={toggleTheme}
         aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
         title={isDark ? "Switch to light mode" : "Switch to dark mode"}
-        className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-line bg-card text-muted transition hover:border-line-strong hover:bg-secondary hover:text-ink"
+        className={
+          onPrimary
+            ? "inline-flex h-9 w-9 items-center justify-center rounded-xl bg-on-primary/15 text-on-primary transition duration-150 hover:bg-on-primary/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-on-primary"
+            : "inline-flex h-9 w-9 items-center justify-center rounded-xl border border-line bg-card text-muted transition duration-150 hover:bg-secondary hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        }
       >
         {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
       </button>

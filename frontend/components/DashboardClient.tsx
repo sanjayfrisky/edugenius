@@ -15,6 +15,8 @@ import { TopNavSection } from "@/components/TopNav";
 import {
   checkBackendHealth,
   generateStudyPackApi,
+  getLatestIngestionJobForDocumentApi,
+  retryIngestionJobApi,
   waitForIngestionJob,
   listStudyDocumentsApi,
   streamChatMessageApi,
@@ -30,6 +32,7 @@ import {
   persistNewConversation,
   writeLocalConversations,
 } from "@/lib/chatStorage";
+import { deduplicateSources, formatSourcesSection } from "@/lib/citations";
 import { createClient } from "@/lib/supabase/client";
 import {
   AgentProviders,
@@ -38,6 +41,8 @@ import {
   Conversation,
   DifficultyLevel,
   HealthResponse,
+  IngestionJobStatus,
+  QuizAttemptRecord,
   SavedStudySession,
   StudyPack,
   StudyDocumentOption,
@@ -65,21 +70,26 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const router = useRouter();
   const studyStorageKey = `edugenius_sessions_v1_${user.id}`;
   const practicedStorageKey = `edugenius_practiced_v1_${user.id}`;
+  const quizHistoryStorageKey = `edugenius_quiz_history_v1_${user.id}`;
+  const activeConversationStorageKey = `edugenius_active_conversation_v1_${user.id}`;
 
   // Navigation & layout state
   const [activeSection, setActiveSection] = useState<TopNavSection>("chat");
   const [dashboardTab, setDashboardTab] =
     useState<DashboardSubTab>("overview");
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // Study packs state (existing EduGenius features)
   const [sessions, setSessions] = useState<SavedStudySession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [questionsPracticed, setQuestionsPracticed] = useState(0);
+  const [quizHistory, setQuizHistory] = useState<QuizAttemptRecord[]>([]);
 
   // Chat conversations state
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [isLoadingConversations, setIsLoadingConversations] = useState(true);
   const [activeConversationId, setActiveConversationId] = useState<
     string | null
   >(null);
@@ -88,12 +98,24 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const streamControllerRef = useRef<AbortController | null>(null);
   const [isUploadingPdf, setIsUploadingPdf] = useState(false);
   const [ingestionStatus, setIngestionStatus] = useState<string | null>(null);
+  const [ingestionJobId, setIngestionJobId] = useState<string | null>(null);
+  const [ingestionJobDetails, setIngestionJobDetails] = useState<IngestionJobStatus | null>(null);
+  const [loadedIngestionDocumentId, setLoadedIngestionDocumentId] = useState<string | null>(null);
+  const [isRetryingIngestion, setIsRetryingIngestion] = useState(false);
+  const [ingestionRetryError, setIngestionRetryError] = useState<string | null>(null);
+  const [ingestionRetryNotice, setIngestionRetryNotice] = useState<string | null>(null);
+  const retryingIngestionRef = useRef(false);
   const [isGeneratingPack, setIsGeneratingPack] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [studyDocuments, setStudyDocuments] = useState<StudyDocumentOption[]>([]);
   const [studyDocumentsUserId, setStudyDocumentsUserId] = useState<string | null>(null);
   const [loadedStudyDocumentsUserId, setLoadedStudyDocumentsUserId] = useState<string | null>(null);
-  const [selectedDocumentId, setSelectedDocumentId] = useState("");
+  const selectedDocumentStorageKey = `edugenius_selected_document_v1_${user.id}`;
+  const [selectedDocumentId, setSelectedDocumentId] = useState(() =>
+    typeof window === "undefined"
+      ? ""
+      : window.localStorage.getItem(selectedDocumentStorageKey) ?? ""
+  );
 
   // Backend health state
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -149,6 +171,13 @@ export default function DashboardClient({ user }: DashboardClientProps) {
             setQuestionsPracticed(parsedCount);
           }
         }
+        const rawQuizHistory = localStorage.getItem(quizHistoryStorageKey);
+        if (rawQuizHistory) {
+          const parsedHistory: QuizAttemptRecord[] = JSON.parse(rawQuizHistory);
+          if (Array.isArray(parsedHistory)) {
+            setQuizHistory(parsedHistory);
+          }
+        }
       } catch {
         // Ignore malformed local storage
       }
@@ -156,7 +185,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     return () => {
       active = false;
     };
-  }, [studyStorageKey, practicedStorageKey]);
+  }, [studyStorageKey, practicedStorageKey, quizHistoryStorageKey]);
 
   useEffect(() => {
     try {
@@ -171,15 +200,21 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     let active = true;
     loadUserConversations(user.id).then(({ conversations: loaded }) => {
       if (!active) return;
-      if (loaded.length > 0) {
-        setConversations(loaded);
-        setActiveConversationId(loaded[0].id);
-      }
-    });
+      setConversations(loaded);
+      const savedId = window.localStorage.getItem(activeConversationStorageKey);
+      setActiveConversationId(loaded.some((conv) => conv.id === savedId) ? savedId : loaded[0]?.id ?? null);
+    }).finally(() => { if (active) setIsLoadingConversations(false); });
     return () => {
       active = false;
     };
-  }, [user.id]);
+  }, [user.id, activeConversationStorageKey]);
+
+  useEffect(() => {
+    try {
+      if (activeConversationId) window.localStorage.setItem(activeConversationStorageKey, activeConversationId);
+      else window.localStorage.removeItem(activeConversationStorageKey);
+    } catch { /* Ignore storage errors */ }
+  }, [activeConversationId, activeConversationStorageKey]);
 
   useEffect(() => {
     let active = true;
@@ -209,7 +244,59 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const isLoadingStudyDocuments = loadedStudyDocumentsUserId !== user.id;
   const activeSelectedDocumentId = visibleStudyDocuments.some(
     (document) => document.id === selectedDocumentId
-  ) ? selectedDocumentId : "";
+  )
+    ? selectedDocumentId
+    : !selectedDocumentId && !isLoadingStudyDocuments
+      ? visibleStudyDocuments[0]?.id ?? ""
+      : "";
+  const isLoadingIngestionJob = Boolean(
+    activeSelectedDocumentId && loadedIngestionDocumentId !== activeSelectedDocumentId
+  );
+
+  const handleSelectStudyDocument = (documentId: string) => {
+    setSelectedDocumentId(documentId);
+    setLoadedIngestionDocumentId(null);
+    setIngestionJobId(null);
+    setIngestionJobDetails(null);
+    setIngestionStatus(null);
+    setIngestionRetryError(null);
+    setIngestionRetryNotice(null);
+    if (documentId) window.localStorage.setItem(selectedDocumentStorageKey, documentId);
+    else window.localStorage.removeItem(selectedDocumentStorageKey);
+  };
+
+  useEffect(() => {
+    let active = true;
+    if (!activeSelectedDocumentId) {
+      return () => {
+        active = false;
+      };
+    }
+
+    getLatestIngestionJobForDocumentApi(activeSelectedDocumentId)
+      .then((job) => {
+        if (!active) return;
+        setIngestionJobDetails(job);
+        setIngestionJobId(job?.id ?? null);
+        setIngestionStatus(job?.status ?? null);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setIngestionJobDetails(null);
+        setIngestionJobId(null);
+        setIngestionStatus(null);
+        setIngestionRetryError(
+          error instanceof Error ? error.message : "Could not load indexing status."
+        );
+      })
+      .finally(() => {
+      if (active) setLoadedIngestionDocumentId(activeSelectedDocumentId);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activeSelectedDocumentId]);
 
   // Keep localStorage synced for instant refresh persistence
   useEffect(() => {
@@ -282,14 +369,16 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   };
 
   const handleDeleteConversation = async (conversationId: string) => {
-    setConversations((prev) => {
-      const remaining = prev.filter((c) => c.id !== conversationId);
-      if (activeConversationId === conversationId) {
-        setActiveConversationId(remaining[0]?.id ?? null);
-      }
-      return remaining;
-    });
-    await persistDeleteConversation(conversationId, user.id);
+    try {
+      await persistDeleteConversation(conversationId, user.id);
+      setConversations((prev) => {
+        const remaining = prev.filter((c) => c.id !== conversationId);
+        if (activeConversationId === conversationId) setActiveConversationId(remaining[0]?.id ?? null);
+        return remaining;
+      });
+    } catch (error) {
+      setChatError(error instanceof Error ? error.message : "Could not delete conversation.");
+    }
   };
 
   const handleSendMessage = async (text: string) => {
@@ -308,19 +397,16 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       targetConv = await ensureActiveConversation(
         deriveConversationTitle(text)
       );
+      await persistMessages(user.id, [userMsg = {
+        id: generateUuid(), conversationId: targetConv.id, role: "user",
+        content: text, createdAt: new Date().toISOString(),
+      }]);
       const isFirstMessage = targetConv.messages.length === 0;
       const nextTitle =
         isFirstMessage && targetConv.title === "New Chat"
           ? deriveConversationTitle(text)
           : targetConv.title;
 
-      userMsg = {
-        id: generateUuid(),
-        conversationId: targetConv.id,
-        role: "user",
-        content: text,
-        createdAt: new Date().toISOString(),
-      };
       aiMsg = {
         id: generateUuid(),
         conversationId: targetConv.id,
@@ -361,7 +447,14 @@ export default function DashboardClient({ user }: DashboardClientProps) {
         } else if (event.type === "provider" && event.provider) {
           provider = event.provider;
         } else if (event.type === "sources" && event.sources) {
-          sources = event.sources;
+          sources = deduplicateSources(event.sources);
+          setConversations((prev) => prev.map((c) =>
+            c.id === targetConv!.id
+              ? { ...c, messages: c.messages.map((m) =>
+                  m.id === aiMsg!.id ? { ...m, sources } : m
+                ) }
+              : c
+          ));
         }
       };
       if (activeSelectedDocumentId) {
@@ -394,13 +487,9 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       if (!streamedText.trim() && !controller.signal.aborted) {
         throw new Error("The AI returned an empty response. Please try again.");
       }
-      let finalContent = streamedText;
-      if (sources.length > 0) {
-        const sourceLines = sources.map((source) =>
-          `[${source.source_id}] ${source.document_name}${source.page_number ? ` — page ${source.page_number}` : ""}`
-        );
-        finalContent += `\n\nSources:\n${sourceLines.join("\n")}`;
-      }
+      const sourceSection = formatSourcesSection(sources);
+      const finalContent = sourceSection ? `${streamedText}\n\n${sourceSection}` : streamedText;
+      const completedSources = sources.length > 0 ? sources : undefined;
       const completedAt = new Date().toISOString();
 
       setConversations((prev) =>
@@ -411,22 +500,30 @@ export default function DashboardClient({ user }: DashboardClientProps) {
                 title: nextTitle,
                 updatedAt: completedAt,
                 messages: c.messages.map((m) => m.id === aiMsg!.id
-                  ? { ...m, content: finalContent, provider: provider || undefined, createdAt: completedAt }
+                  ? { ...m, content: finalContent, provider: provider || undefined, sources: completedSources, createdAt: completedAt }
                   : m),
               }
             : c
         )
       );
 
-      await persistConversationUpdate(targetConv.id, user.id, {
-        title: nextTitle,
-        updatedAt: completedAt,
-      });
-      await persistMessages(user.id, [userMsg, { ...aiMsg, content: finalContent, provider: provider || undefined, createdAt: completedAt }]);
+      await persistMessages(user.id, [{ ...aiMsg, content: finalContent, provider: provider || undefined, sources: completedSources, createdAt: completedAt }]);
+      await persistConversationUpdate(targetConv.id, user.id, { title: nextTitle, updatedAt: completedAt });
     } catch (err) {
       if (targetConv && userMsg && aiMsg) {
         if (streamedText.trim()) {
-          const partial = { ...aiMsg, content: streamedText, provider: provider || undefined };
+          const sourceSection = formatSourcesSection(sources);
+          const partialContent = sourceSection ? `${streamedText}\n\n${sourceSection}` : streamedText;
+          const partial = {
+            ...aiMsg,
+            content: partialContent,
+            provider: provider || undefined,
+            sources: sources.length > 0 ? sources : undefined,
+          };
+          setConversations((prev) => prev.map((c) => c.id === targetConv!.id
+            ? { ...c, messages: c.messages.map((m) => m.id === aiMsg!.id ? partial : m) }
+            : c
+          ));
           await persistMessages(user.id, [userMsg, partial]);
         } else {
           setConversations((prev) => prev.map((c) => c.id === targetConv!.id
@@ -451,14 +548,19 @@ export default function DashboardClient({ user }: DashboardClientProps) {
 
   const handleAttachPdf = async (file: File) => {
     setChatError(null);
+    setIngestionRetryError(null);
+    setIngestionRetryNotice(null);
+    setIngestionJobId(null);
     setIsUploadingPdf(true);
     try {
       const data = await uploadPdfFile(file);
+      setIngestionJobId(data.ingestion_job_id);
       setIngestionStatus(data.ingestion_status);
       void waitForIngestionJob(data.ingestion_job_id, (job) => {
+        setIngestionJobDetails(job);
         setIngestionStatus(job.status);
         if (job.status === "completed") {
-          setSelectedDocumentId(job.document_id);
+          handleSelectStudyDocument(job.document_id);
           void listStudyDocumentsApi().then(setStudyDocuments).catch(() => undefined);
         }
       }).catch(() => setIngestionStatus("status unavailable"));
@@ -491,19 +593,57 @@ export default function DashboardClient({ user }: DashboardClientProps) {
         )
       );
 
+      await persistMessages(user.id, [systemNotice]);
       await persistConversationUpdate(targetConv.id, user.id, {
         title: targetConv.messages.length === 0 ? cleanTitle : targetConv.title,
         contextText: data.extracted_text,
         attachmentName: data.filename,
         updatedAt: now,
       });
-      await persistMessages(user.id, [systemNotice]);
     } catch (err) {
       setChatError(
         err instanceof Error ? err.message : "Failed to extract PDF text."
       );
     } finally {
       setIsUploadingPdf(false);
+    }
+  };
+
+  const handleRetryIngestion = async () => {
+    if (!ingestionJobId || retryingIngestionRef.current) return;
+    retryingIngestionRef.current = true;
+    setIsRetryingIngestion(true);
+    setIngestionRetryError(null);
+    setIngestionRetryNotice(null);
+    try {
+      const job = await retryIngestionJobApi(ingestionJobId);
+      setIngestionJobDetails(job);
+      setIngestionStatus(job.status);
+      setIngestionRetryNotice("Retry queued. Checking indexing status...");
+      void waitForIngestionJob(ingestionJobId, (currentJob) => {
+        setIngestionJobDetails(currentJob);
+        setIngestionStatus(currentJob.status);
+        if (currentJob.status === "completed") {
+          setIngestionRetryNotice("PDF indexing completed successfully.");
+        } else if (currentJob.status === "failed") {
+          setIngestionRetryNotice("Indexing failed again. Review the job status before retrying.");
+        }
+        if (currentJob.status === "completed") {
+          handleSelectStudyDocument(currentJob.document_id);
+          void listStudyDocumentsApi().then(setStudyDocuments).catch(() => undefined);
+        }
+      }).catch(() => {
+        setIngestionStatus("status unavailable");
+        setIngestionRetryNotice("Retry was queued, but its current status is unavailable.");
+      });
+    } catch (error) {
+      setIngestionRetryNotice(null);
+      setIngestionRetryError(
+        error instanceof Error ? error.message : "Could not retry PDF indexing."
+      );
+    } finally {
+      retryingIngestionRef.current = false;
+      setIsRetryingIngestion(false);
     }
   };
 
@@ -588,9 +728,16 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     setActiveSection("dashboard");
   };
 
-  const handleQuizSubmitted = (answeredCount: number) => {
+  const handleQuizSubmitted = (summary: {
+    answeredCount: number;
+    score: number;
+    total: number;
+    percentage: number;
+    weakTopics: string[];
+    strongTopics: string[];
+  }) => {
     setQuestionsPracticed((prev) => {
-      const next = prev + answeredCount;
+      const next = prev + summary.answeredCount;
       try {
         localStorage.setItem(practicedStorageKey, String(next));
       } catch {
@@ -598,6 +745,40 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       }
       return next;
     });
+    const record: QuizAttemptRecord = {
+      id: generateUuid(),
+      title: activeSession?.title || "Study Guide Quiz",
+      score: summary.score,
+      total: summary.total,
+      percentage: summary.percentage,
+      difficulty: activeSession?.difficulty,
+      weakTopics: summary.weakTopics,
+      strongTopics: summary.strongTopics,
+      submittedAt: new Date().toISOString(),
+    };
+    setQuizHistory((prev) => {
+      const next = [record, ...prev].slice(0, 20);
+      try {
+        localStorage.setItem(quizHistoryStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleClearLocalData = () => {
+    setSessions([]);
+    setActiveSessionId(null);
+    setQuestionsPracticed(0);
+    setQuizHistory([]);
+    try {
+      localStorage.removeItem(studyStorageKey);
+      localStorage.removeItem(practicedStorageKey);
+      localStorage.removeItem(quizHistoryStorageKey);
+    } catch {
+      // Ignore storage errors
+    }
   };
 
   return (
@@ -607,6 +788,8 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       mobileDrawerOpen={mobileDrawerOpen}
       onToggleMobileDrawer={() => setMobileDrawerOpen((prev) => !prev)}
       onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
+      sidebarCollapsed={sidebarCollapsed}
+      onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
       backendOnline={backendOnline}
       user={{ fullName: user.fullName, email: user.email }}
       conversations={conversations}
@@ -615,6 +798,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       onSelectConversation={handleSelectConversation}
       onRenameConversation={handleRenameConversation}
       onDeleteConversation={handleDeleteConversation}
+      isLoadingConversations={isLoadingConversations}
       onLogout={handleLogout}
       isLoggingOut={isLoggingOut}
     >
@@ -633,12 +817,19 @@ export default function DashboardClient({ user }: DashboardClientProps) {
           onOpenDashboardTab={openDashboardTab}
           studyDocuments={visibleStudyDocuments}
           selectedDocumentId={activeSelectedDocumentId}
-          onSelectStudyDocument={setSelectedDocumentId}
+          onSelectStudyDocument={handleSelectStudyDocument}
           isLoadingStudyDocuments={isLoadingStudyDocuments}
+          isLoadingIngestionJob={isLoadingIngestionJob}
+          ingestionJobDetails={ingestionJobDetails}
           hasStudyPack={Boolean(activeSession)}
           isSending={isSending}
           isUploadingPdf={isUploadingPdf}
           ingestionStatus={ingestionStatus}
+          ingestionJobId={ingestionJobId}
+          isRetryingIngestion={isRetryingIngestion}
+          ingestionRetryError={ingestionRetryError}
+          ingestionRetryNotice={ingestionRetryNotice}
+          onRetryIngestion={handleRetryIngestion}
           isGeneratingPack={isGeneratingPack}
           errorMessage={chatError}
         />
@@ -713,6 +904,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
               studyDocuments={visibleStudyDocuments}
               conversations={conversations}
               questionsPracticed={questionsPracticed}
+              quizHistory={quizHistory}
               onSelectTab={setDashboardTab}
               onSelectSession={setActiveSessionId}
               onOpenConversation={(convId) => {
@@ -767,6 +959,8 @@ export default function DashboardClient({ user }: DashboardClientProps) {
             backendOnline={backendOnline}
             onRefreshHealth={refreshHealth}
             user={user}
+            conversations={conversations}
+            onClearLocalData={handleClearLocalData}
             onOpenPlugins={() => setActiveSection("plugins")}
             onLogout={handleLogout}
             isLoggingOut={isLoggingOut}
