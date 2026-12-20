@@ -5,6 +5,7 @@ from typing import Any
 from backend.ai.agents.mcq_agent.state import MCQState
 from backend.ai.llm_client import generate_response, generate_response_with_callback, stream_was_cancelled
 from backend.utils import MAX_LECTURE_CHARS, logger, normalize_difficulty
+from backend.utils.performance import measure_stage
 
 MAX_MCQ_GENERATION_ATTEMPTS = 3
 
@@ -87,16 +88,18 @@ def generate_mcqs_node(state: MCQState) -> dict[str, Any]:
     stream_callback = state.get("stream_callback")
     if stream_callback and stream_was_cancelled(stream_callback):
         return {"raw_response": None, "mcqs_data": None, "mcq_error": "Generation was stopped."}
-    if stream_callback:
-        stream_callback({"type": "agent_start", "agent": "Multiple-choice questions", "attempt": attempts})
-        raw_response, error, provider = generate_response_with_callback(
-            prompt,
-            4000,
-            lambda event: stream_callback({**event, "agent": "Multiple-choice questions", "attempt": attempts}),
-            agent_name="mcq",
-        )
-    else:
-        raw_response, error, provider = generate_response(prompt, max_tokens=4000, agent_name="mcq")
+    stage = "mcq_generation_retry" if attempts > 1 else "mcq_generation"
+    with measure_stage(stage, agent_name="mcq", retry_count=attempts - 1):
+        if stream_callback:
+            stream_callback({"type": "agent_start", "agent": "Multiple-choice questions", "attempt": attempts})
+            raw_response, error, provider = generate_response_with_callback(
+                prompt,
+                4000,
+                lambda event: stream_callback({**event, "agent": "Multiple-choice questions", "attempt": attempts}),
+                agent_name="mcq",
+            )
+        else:
+            raw_response, error, provider = generate_response(prompt, max_tokens=4000, agent_name="mcq")
 
     if error or not raw_response:
         logger.error("MCQ Generation Agent provider failure: %s", error)

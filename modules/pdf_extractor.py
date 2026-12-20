@@ -1,6 +1,9 @@
 
 from pypdf import PdfReader
 from io import BytesIO
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def extract_pdf_text(pdf_file):
@@ -38,4 +41,5 @@ def extract_pdf_text(pdf_file):
         return extracted_text, None
 
     except Exception as error:
-        return None, f"PDF extraction failed: {str(error)}"
+        logger.error("PDF parsing failed (error_type=%s).", type(error).__name__)
+        return None, "The PDF could not be read. Please check the file and try again."

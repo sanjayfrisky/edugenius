@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import logging
 import time
@@ -21,6 +22,7 @@ logger.setLevel(logging.INFO)
 logger.propagate = False
 _request_id: ContextVar[str] = ContextVar("edugenius_request_id", default="-")
 _endpoint: ContextVar[Scope | None] = ContextVar("edugenius_endpoint", default=None)
+_stage_stack: ContextVar[tuple[str, ...]] = ContextVar("edugenius_stage_stack", default=())
 _PROVIDER_MODELS = {
     "gemini": ("GEMINI_MODEL", "gemini-3.8-flash"),
     "groq": ("GROQ_MODEL", "openai/gpt-oss-120b"),
@@ -38,6 +40,30 @@ def _model_for_provider(provider: str | None) -> str | None:
     return os.getenv(model_config[0], model_config[1]) if model_config else None
 
 
+def current_request_id() -> str:
+    """Return the active request correlation ID, if this code runs inside a request."""
+    value = _request_id.get()
+    return value if value != "-" else str(uuid.uuid4())
+
+
+def capture_request_context() -> tuple[str, Scope | None]:
+    """Capture correlation fields for a background worker without stage-stack leakage."""
+    return current_request_id(), _endpoint.get()
+
+
+@contextmanager
+def request_context(context: tuple[str, Scope | None]) -> Iterator[None]:
+    request_token = _request_id.set(context[0])
+    endpoint_token = _endpoint.set(context[1])
+    stack_token = _stage_stack.set(())
+    try:
+        yield
+    finally:
+        _stage_stack.reset(stack_token)
+        _endpoint.reset(endpoint_token)
+        _request_id.reset(request_token)
+
+
 def log_stage(
     stage: str,
     duration_ms: float,
@@ -48,6 +74,13 @@ def log_stage(
     queue_wait_ms: float | None = None,
     retry_duration_ms: float | None = None,
     fallback_duration_ms: float | None = None,
+    provider_response_duration_ms: float | None = None,
+    provider_connection_duration_ms: float | None = None,
+    queue_timeout: bool | None = None,
+    cooldown_duration_ms: float | None = None,
+    fallback_started_at: str | None = None,
+    fallback_completed_at: str | None = None,
+    final_successful_provider: str | None = None,
     retry_count: int | None = None,
     fallback_count: int | None = None,
     input_tokens: int | None = None,
@@ -64,8 +97,19 @@ def log_stage(
     http_status: int | None = None,
     rate_limit_category: str | None = None,
     reset_at: str | None = None,
+    stage_id: str | None = None,
+    parent_stage_id: str | None = None,
+    started_at: str | None = None,
+    ended_at: str | None = None,
+    exception_category: str | None = None,
+    metrics: dict[str, Any] | None = None,
 ) -> None:
     """Write one JSON log record without request contents or user identifiers."""
+    ended_time = datetime.now(timezone.utc)
+    ended_at = ended_at or ended_time.isoformat()
+    if started_at is None:
+        started_at = datetime.fromtimestamp(ended_time.timestamp() - max(0.0, duration_ms) / 1000.0, timezone.utc).isoformat()
+    stage_id = stage_id or str(uuid.uuid4())
     scope = _endpoint.get()
     route = scope.get("route") if scope else None
     endpoint = (
@@ -74,7 +118,7 @@ def log_stage(
         else "unmatched"
     )
     record: dict[str, Any] = {
-        "request_id": _request_id.get(),
+        "request_id": _request_id.get() if _request_id.get() != "-" else str(uuid.uuid4()),
         "endpoint": endpoint,
         "execution_stage": stage,
         "duration_ms": round(duration_ms, 2),
@@ -84,17 +128,28 @@ def log_stage(
     }
     contextual_fields = {
         "agent": agent_name,
-        "document_id": document_id,
         "chunk_index": chunk_index,
         "chunk_count": chunk_count,
         "finish_reason": finish_reason,
         "failure_category": failure_category,
         "fallback_provider": fallback_provider,
+        "provider_response_duration_ms": round(provider_response_duration_ms, 2) if provider_response_duration_ms is not None else None,
+        "provider_connection_duration_ms": round(provider_connection_duration_ms, 2) if provider_connection_duration_ms is not None else None,
+        "queue_timeout": queue_timeout,
+        "cooldown_duration_ms": round(cooldown_duration_ms, 2) if cooldown_duration_ms is not None else None,
+        "fallback_started_at": fallback_started_at,
+        "fallback_completed_at": fallback_completed_at,
+        "final_successful_provider": final_successful_provider,
         "estimated_input_tokens": estimated_input_tokens,
         "task_type": task_type,
         "http_status": http_status,
         "rate_limit_category": rate_limit_category,
         "reset_at": reset_at,
+        "stage_id": stage_id,
+        "parent_stage_id": parent_stage_id,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "exception_category": exception_category,
     }
     record.update({key: value for key, value in contextual_fields.items() if value is not None})
     optional_metrics = {
@@ -109,7 +164,41 @@ def log_stage(
     for key, value in optional_metrics.items():
         if value is not None:
             record[key] = value
-    logger.info(json.dumps(record, separators=(",", ":")))
+    if metrics:
+        safe_metrics = _safe_metrics(metrics)
+        record.update(safe_metrics)
+    try:
+        logger.info(json.dumps(record, separators=(",", ":")))
+    except Exception:
+        # Monitoring failures must not interrupt user-facing work.
+        return
+
+
+_SAFE_METRIC_KEYS = frozenset({
+    "pdf_bytes", "output_bytes", "page_count", "character_count", "chunk_count", "summary_chunk_count",
+    "batch_index", "batch_count", "batch_size", "vector_count", "requested_vector_count", "retrieved_chunk_count",
+    "cache_hits", "attempt", "http_status", "status_code", "agent_start_order",
+    "rate_limit_event",
+})
+
+
+class StageStatus:
+    """Allow an operation that returns an error value to mark its measured span failed."""
+
+    exception_category: str | None = None
+
+    def fail(self, category: str) -> None:
+        if category and category.isidentifier():
+            self.exception_category = category[:80]
+
+
+def _safe_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Keep only approved scalar performance fields; never accept arbitrary text."""
+    safe: dict[str, Any] = {}
+    for key, value in metrics.items():
+        if key in _SAFE_METRIC_KEYS and isinstance(value, (int, float, bool)):
+            safe[key] = value
+    return safe
 
 
 @contextmanager
@@ -118,21 +207,52 @@ def measure_stage(
     *,
     provider: str | None = None,
     model: str | None = None,
-) -> Iterator[None]:
-    """Measure a synchronous operation and record success or failure."""
+    agent_name: str | None = None,
+    metrics: dict[str, Any] | None = None,
+    estimated_input_tokens: int | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    retry_count: int | None = None,
+) -> Iterator[StageStatus]:
+    """Measure a nested span with request-safe correlation and privacy-filtered fields."""
+    stage_id = str(uuid.uuid4())
+    stack = _stage_stack.get()
+    stack_token = _stage_stack.set((*stack, stage_id))
     started = time.perf_counter()
+    started_at = datetime.now(timezone.utc).isoformat()
     succeeded = False
+    status = StageStatus()
     try:
-        yield
-        succeeded = True
+        yield status
+        succeeded = status.exception_category is None
+    except Exception as exc:
+        status.exception_category = type(exc).__name__
+        raise
     finally:
-        log_stage(
-            stage,
-            (time.perf_counter() - started) * 1000,
-            success=succeeded,
-            provider=provider,
-            model=model,
-        )
+        ended_at = datetime.now(timezone.utc).isoformat()
+        try:
+            log_stage(
+                stage,
+                (time.perf_counter() - started) * 1000,
+                success=succeeded,
+                provider=provider,
+                model=model,
+                agent_name=agent_name,
+                estimated_input_tokens=estimated_input_tokens,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                retry_count=retry_count,
+                stage_id=stage_id,
+                parent_stage_id=stack[-1] if stack else None,
+                started_at=started_at,
+                ended_at=ended_at,
+                exception_category=status.exception_category,
+                metrics=metrics,
+            )
+        except Exception:
+            pass
+        finally:
+            _stage_stack.reset(stack_token)
 
 
 class PerformanceMiddleware:
@@ -153,7 +273,9 @@ class PerformanceMiddleware:
         state["request_id"] = request_id
         endpoint_token = _endpoint.set(scope)
         request_token = _request_id.set(request_id)
+        stage_stack_token = _stage_stack.set(())
         started = time.perf_counter()
+        started_at = datetime.now(timezone.utc).isoformat()
         status_code = 500
         completed = False
 
@@ -171,6 +293,9 @@ class PerformanceMiddleware:
                     "total_api_request",
                     (time.perf_counter() - started) * 1000,
                     success=200 <= status_code < 400,
+                    http_status=status_code,
+                    started_at=started_at,
+                    ended_at=datetime.now(timezone.utc).isoformat(),
                 )
 
         try:
@@ -181,11 +306,16 @@ class PerformanceMiddleware:
                     "total_api_request",
                     (time.perf_counter() - started) * 1000,
                     success=False,
+                    http_status=status_code,
+                    exception_category="UnhandledAPIError",
+                    started_at=started_at,
+                    ended_at=datetime.now(timezone.utc).isoformat(),
                 )
             raise
         finally:
             _request_id.reset(request_token)
             _endpoint.reset(endpoint_token)
+            _stage_stack.reset(stage_stack_token)
 
 
 def timed_stream(

@@ -5,6 +5,7 @@ import copy
 import hashlib
 import os
 import threading
+import time
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -15,7 +16,7 @@ from backend.ai.agents.short_qa_agent import short_qa_graph
 from backend.ai.agents.state import SupervisorState
 from backend.ai.agents.summary_agent import summary_graph
 from backend.core.tracing import trace_operation
-from backend.utils.performance import measure_stage
+from backend.utils.performance import _model_for_provider, log_stage, measure_stage
 
 
 def _route_after_validation(state: SupervisorState, parallel_agents: bool) -> str:
@@ -36,8 +37,29 @@ def _invoke_subgraph(graph, state: SupervisorState, stage: str, output_keys: tup
         "difficulty": state.get("difficulty", "Beginner"),
         "stream_callback": state.get("stream_callback"),
     }
-    with measure_stage(stage):
+    agent_name = stage.removesuffix("_agent_execution")
+    agent_started = time.perf_counter()
+    with measure_stage(
+        stage,
+        agent_name=agent_name,
+        metrics={"character_count": len(inputs["lecture_text"])},
+    ) as measurement:
         result = graph.invoke(inputs)
+        error_keys = [key for key in output_keys if key.endswith("_error")]
+        execution_failed = any(result.get(key) for key in error_keys)
+        if execution_failed:
+            measurement.fail("agent_failure")
+    provider_keys = [key for key in output_keys if key.endswith("_provider")]
+    provider = next((result.get(key) for key in provider_keys if result.get(key)), None)
+    log_stage(
+        "agent_execution_result",
+        (time.perf_counter() - agent_started) * 1000,
+        success=not execution_failed,
+        provider=provider,
+        model=_model_for_provider(provider),
+        agent_name=agent_name,
+        failure_category="agent_failure" if execution_failed else None,
+    )
     return {key: result.get(key) for key in output_keys}
 
 
@@ -121,6 +143,15 @@ def _run_short_qa_agent(state: SupervisorState):
     )
 
 
+def _assemble_measured(state: SupervisorState) -> dict[str, Any]:
+    """Measure final validation and study-pack aggregation as its own stage."""
+    with measure_stage("study_pack_aggregation", agent_name="supervisor") as measurement:
+        result = assemble_study_pack_node(state)
+        if result.get("error"):
+            measurement.fail("aggregation_failure")
+        return result
+
+
 def build_supervisor_graph():
     builder = StateGraph(SupervisorState)
     parallel_setting = os.getenv("STUDY_PACK_PARALLEL_AGENTS", "true").strip().lower()
@@ -131,7 +162,7 @@ def build_supervisor_graph():
     builder.add_node("summary_agent", _run_summary_agent)
     builder.add_node("mcq_agent", _run_mcq_agent)
     builder.add_node("short_qa_agent", _run_short_qa_agent)
-    builder.add_node("assemble", assemble_study_pack_node)
+    builder.add_node("assemble", _assemble_measured)
 
     builder.add_edge(START, "validate_input")
     builder.add_conditional_edges(
@@ -202,7 +233,7 @@ def coordinate_study_pack(
             },
         ) as span:
             with measure_stage("study_pack_generation"):
-                with measure_stage("agent_execution"):
+                with measure_stage("agent_execution", metrics={"character_count": len(lecture_text or "")}):
                     result = supervisor_graph.invoke(
                         {
                             "lecture_text": lecture_text,

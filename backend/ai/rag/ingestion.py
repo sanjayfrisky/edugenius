@@ -1,12 +1,14 @@
 """PDF document ingestion service for the EduGenius AI RAG pipeline."""
 
 from datetime import datetime, timezone
+from contextlib import nullcontext
 from io import BytesIO
 from typing import Any
 
 from pypdf import PdfReader
 
 from backend.ai.rag.schemas import ExtractedPage, IngestedDocument, IngestionResult
+from backend.ai.rag.diagnostics import USER_ERROR, ingestion_stage
 from backend.ai.rag.text_cleaner import clean_page_text
 from backend.core.tracing import trace_operation
 from backend.db.client import get_user_storage_client
@@ -16,9 +18,11 @@ from backend.db.crud import (
     update_ingestion_job,
 )
 from backend.utils.logger import logger
+from backend.utils.performance import measure_stage
 
 STORAGE_BUCKET = "study-materials"
 DEFAULT_MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_PDF_PAGES = 15
 
 
 class DocumentIngestionError(Exception):
@@ -27,6 +31,58 @@ class DocumentIngestionError(Exception):
     def __init__(self, message: str, status_code: int = 400):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _open_pdf_reader(pdf_bytes: bytes) -> tuple[PdfReader, int]:
+    """Open and count pages, translating only PDF reader failures."""
+    try:
+        with measure_stage("pdf_reader_open", metrics={"pdf_bytes": len(pdf_bytes)}):
+            reader = PdfReader(BytesIO(pdf_bytes))
+        with measure_stage("pdf_page_count", metrics={"pdf_bytes": len(pdf_bytes)}):
+            total_pages = len(reader.pages)
+        return reader, total_pages
+    except Exception as exc:
+        logger.error("PDF parsing failed (error_type=%s).", type(exc).__name__)
+        raise DocumentIngestionError(
+            "The PDF could not be read. Please check the file and try again.",
+            status_code=400,
+        ) from exc
+
+
+def _extract_raw_pdf_pages(
+    reader: PdfReader,
+    total_pages: int,
+    pdf_bytes_size: int,
+    job_id: str | None,
+    document_id: str | None,
+) -> list[tuple[int, str]]:
+    """Extract page text while keeping individual page failures bounded."""
+    raw_pages: list[tuple[int, str]] = []
+    try:
+        with measure_stage(
+            "pdf_extraction",
+            metrics={"pdf_bytes": pdf_bytes_size, "page_count": total_pages},
+        ):
+            for page_number, page in enumerate(reader.pages, start=1):
+                try:
+                    raw_pages.append((page_number, page.extract_text() or ""))
+                except Exception as exc:
+                    logger.warning(
+                        "ingestion_stage job_id=%s document_id=%s stage=pdf_extraction "
+                        "page_number=%d status=partial_failure error_type=%s",
+                        job_id or "untracked",
+                        document_id or "untracked",
+                        page_number,
+                        type(exc).__name__,
+                    )
+                    raw_pages.append((page_number, ""))
+    except Exception as exc:
+        logger.error("PDF parsing failed (error_type=%s).", type(exc).__name__)
+        raise DocumentIngestionError(
+            "The PDF could not be read. Please check the file and try again.",
+            status_code=400,
+        ) from exc
+    return raw_pages
 
 
 def validate_pdf_file(
@@ -62,43 +118,55 @@ def validate_pdf_file(
         )
 
 
-def extract_pdf_pages(pdf_bytes: bytes) -> list[ExtractedPage]:
+def extract_pdf_pages(
+    pdf_bytes: bytes,
+    authenticated_user: Any | None = None,
+    job_id: str | None = None,
+    document_id: str | None = None,
+) -> list[ExtractedPage]:
     """Extract and clean text from each PDF page while preserving page numbers."""
-    try:
-        reader = PdfReader(BytesIO(pdf_bytes))
-    except Exception as exc:
-        raise DocumentIngestionError(
-            f"PDF extraction failed: {exc}",
-            status_code=400,
-        ) from exc
+    diagnostic = (
+        ingestion_stage(authenticated_user, job_id, document_id, "pdf_extraction")
+        if authenticated_user is not None and job_id and document_id
+        else nullcontext()
+    )
+    with diagnostic:
+        reader, total_pages = _open_pdf_reader(pdf_bytes)
+        if total_pages > MAX_PDF_PAGES:
+            raise DocumentIngestionError(
+                f"PDF exceeds the maximum limit of {MAX_PDF_PAGES} pages.",
+                status_code=400,
+            )
+        raw_pages = _extract_raw_pdf_pages(
+            reader, total_pages, len(pdf_bytes), job_id, document_id
+        )
 
-    total_pages = len(reader.pages)
     if total_pages == 0:
         raise DocumentIngestionError("The uploaded PDF has 0 pages.", status_code=400)
 
     pages: list[ExtractedPage] = []
-    for page_number, page in enumerate(reader.pages, start=1):
-        try:
-            raw_text = page.extract_text() or ""
-        except Exception as exc:
-            logger.warning("Failed to extract page %d: %s", page_number, exc)
-            raw_text = ""
-
-        cleaned = clean_page_text(raw_text)
-        if cleaned:
-            pages.append(
-                ExtractedPage(
-                    page_number=page_number,
-                    text=cleaned,
-                    char_count=len(cleaned),
-                )
+    diagnostic = (
+        ingestion_stage(authenticated_user, job_id, document_id, "text_cleaning")
+        if authenticated_user is not None and job_id and document_id
+        else nullcontext()
+    )
+    with diagnostic:
+        with measure_stage("text_cleaning", metrics={"page_count": total_pages}):
+            for page_number, raw_text in raw_pages:
+                cleaned = clean_page_text(raw_text)
+                if cleaned:
+                    pages.append(
+                        ExtractedPage(
+                            page_number=page_number,
+                            text=cleaned,
+                            char_count=len(cleaned),
+                        )
+                    )
+        if not pages:
+            raise DocumentIngestionError(
+                "No readable text found in this PDF (it may be scanned or empty).",
+                status_code=400,
             )
-
-    if not pages:
-        raise DocumentIngestionError(
-            "No readable text found in this PDF (it may be scanned or empty).",
-            status_code=400,
-        )
 
     return pages
 
@@ -112,8 +180,9 @@ def download_pdf_from_storage(
         storage = get_user_storage_client(authenticated_user)
         data = storage.from_(STORAGE_BUCKET).download(file_path)
     except Exception as exc:
+        logger.error("PDF storage retrieval failed (error_type=%s).", type(exc).__name__)
         raise DocumentIngestionError(
-            f"Failed to download PDF from storage: {exc}",
+            "Could not retrieve the PDF from private storage.",
             status_code=502,
         ) from exc
 
@@ -158,17 +227,19 @@ def ingest_document(
         inputs={"document_id": document_id, "has_inline_bytes": file_bytes is not None},
     ) as span:
         try:
-            raw_bytes = (
-                file_bytes
-                if file_bytes is not None
-                else download_pdf_from_storage(authenticated_user, doc_row["file_path"])
-            )
-            validate_pdf_file(
-                raw_bytes,
-                filename=doc_row.get("file_name"),
-                content_type="application/pdf",
-            )
-            pages = extract_pdf_pages(raw_bytes)
+            if file_bytes is not None:
+                raw_bytes = file_bytes
+            else:
+                with ingestion_stage(authenticated_user, job_id, document_id, "storage_retrieval"):
+                    raw_bytes = download_pdf_from_storage(authenticated_user, doc_row["file_path"])
+            with ingestion_stage(authenticated_user, job_id, document_id, "pdf_validation"):
+                with measure_stage("pdf_validation", metrics={"pdf_bytes": len(raw_bytes)}):
+                    validate_pdf_file(
+                        raw_bytes,
+                        filename=doc_row.get("file_name"),
+                        content_type="application/pdf",
+                    )
+            pages = extract_pdf_pages(raw_bytes, authenticated_user, job_id, document_id)
             total_chars = sum(page.char_count for page in pages)
 
             ingested = IngestedDocument(
@@ -208,7 +279,7 @@ def ingest_document(
                 job_id=job_id,
                 updates={
                     "status": "failed",
-                    "error_message": str(exc),
+                    "error_message": USER_ERROR,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                 },
             )

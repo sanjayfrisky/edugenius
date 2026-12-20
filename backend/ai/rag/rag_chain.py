@@ -136,16 +136,20 @@ def stream_answer_with_rag(
     difficulty: str = "Beginner",
     max_context_chars: int = DEFAULT_CONTEXT_CHAR_LIMIT,
     retrieval_fn: Callable[..., list[RetrievedChunk]] = retrieve_chunks,
+    stage_callback: Callable[[str], None] | None = None,
 ):
     """Yield source metadata and model text deltas for an authenticated RAG answer."""
     if not question or not question.strip():
         raise ValueError("A question is required.")
     try:
+        if stage_callback and retrieval_fn is not retrieve_chunks:
+            stage_callback("query_embedding")
         chunks = retrieval_fn(
             authenticated_user,
             question.strip(),
             top_k=top_k,
             document_id=document_id,
+            **({"stage_callback": stage_callback} if retrieval_fn is retrieve_chunks and stage_callback else {}),
         )
     except Exception as exc:
         raise RAGChainError("Could not search the selected study material.") from exc
@@ -157,8 +161,15 @@ def stream_answer_with_rag(
             "content": "I couldn't find relevant information in the selected study material. Try rephrasing your question or selecting another document.",
         }
         yield {"type": "provider", "provider": "retrieval"}
+        if stage_callback:
+            stage_callback("completed")
         yield {"type": "done"}
         return
+
+    if stage_callback and retrieval_fn is not retrieve_chunks:
+        stage_callback("vector_retrieval")
+    if stage_callback:
+        stage_callback("context_preparation")
 
     names: dict[str, str] = {}
     labeled: list[tuple[str, str]] = []
@@ -192,17 +203,25 @@ def stream_answer_with_rag(
         yield {"type": "sources", "sources": []}
         yield {"type": "delta", "content": "I couldn't find relevant information in the selected study material."}
         yield {"type": "provider", "provider": "retrieval"}
+        if stage_callback:
+            stage_callback("completed")
         yield {"type": "done"}
         return
     yield {"type": "sources", "sources": sources[:used_count]}
     prompt = build_rag_prompt(question, context, difficulty=difficulty)
     try:
+        if stage_callback:
+            stage_callback("generation_start")
         events = timed_stream(
             stream_response(prompt, max_tokens=1500),
             log_first_token=False,
             log_total_generation=False,
         )
+        if stage_callback:
+            stage_callback("generation_streaming")
         for event in events:
+            if event.get("type") == "done" and stage_callback:
+                stage_callback("completed")
             yield event
             if event.get("type") in {"done", "error"}:
                 return

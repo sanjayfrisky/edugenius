@@ -1,11 +1,12 @@
 """Bounded in-process dispatch for document ingestion jobs."""
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timezone
 import threading
+from time import perf_counter
 from typing import Any
 
-from backend.db.crud import update_ingestion_job
+from backend.ai.rag.diagnostics import record_unattributed_worker_failure
+from backend.utils.performance import capture_request_context, measure_stage, request_context
 from backend.utils.logger import logger
 from backend.workers.ingestion_worker import run_ingestion_worker
 
@@ -36,30 +37,42 @@ class IngestionDispatcher:
             if not self._slots.acquire(blocking=False):
                 raise IngestionQueueFull("Ingestion capacity is currently full.")
             self._active_jobs.add(job_id)
+        request_correlation = capture_request_context()
         try:
-            future = self._executor.submit(self._run, authenticated_user, document_id, job_id)
+            future = self._executor.submit(
+                self._run_with_request_context, request_correlation, authenticated_user, document_id, job_id
+            )
         except Exception:
             self._release(job_id)
             raise
         future.add_done_callback(lambda _future: self._release(job_id))
         return future
 
+    def _run_with_request_context(self, correlation, authenticated_user, document_id, job_id) -> None:
+        with request_context(correlation):
+            with measure_stage("rag_ingestion_job"):
+                self._run(authenticated_user, document_id, job_id)
+
     def _run(self, authenticated_user: Any, document_id: str, job_id: str) -> None:
+        started = perf_counter()
         try:
             result = run_ingestion_worker(authenticated_user, document_id, job_id=job_id)
             if result.get("status") != "completed":
                 logger.warning("Ingestion worker returned an incomplete result (status=%s).", result.get("status"))
         except Exception as exc:
-            logger.error("Ingestion worker failed (%s).", type(exc).__name__)
+            logger.error(
+                "ingestion_worker job_id=%s document_id=%s stage=worker duration_ms=%.2f status=failure error_type=%s",
+                job_id,
+                document_id,
+                (perf_counter() - started) * 1000,
+                type(exc).__name__,
+            )
             try:
-                update_ingestion_job(
+                record_unattributed_worker_failure(
                     authenticated_user,
                     job_id,
-                    {
-                        "status": "failed",
-                        "error_message": "Document ingestion failed.",
-                        "completed_at": datetime.now(timezone.utc).isoformat(),
-                    },
+                    document_id,
+                    exc,
                 )
             except Exception as update_exc:
                 logger.error("Failed to mark ingestion job failed (%s).", type(update_exc).__name__)

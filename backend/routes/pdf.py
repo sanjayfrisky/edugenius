@@ -24,6 +24,7 @@ from backend.db.crud import (
 )
 from backend.models.pdf import UploadPdfResponse
 from backend.utils.logger import logger
+from backend.utils.performance import measure_stage
 from backend.workers.ingestion_dispatcher import IngestionQueueFull, ingestion_dispatcher
 from modules.pdf_extractor import extract_pdf_text
 
@@ -136,29 +137,40 @@ async def upload_pdf(
 ) -> UploadPdfResponse:
     """Store the PDF privately, create owned records, and queue RAG ingestion."""
     filename = _safe_filename(file.filename or "uploaded.pdf")
-    pdf_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    with measure_stage("pdf_upload_read"):
+        pdf_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
+    upload_metrics = {"pdf_bytes": len(pdf_bytes)}
     if len(pdf_bytes) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400, detail="PDF exceeds the maximum allowed size of 20 MB.")
     try:
-        validate_pdf_file(pdf_bytes, filename=filename, content_type=file.content_type)
+        with measure_stage("pdf_validation", metrics=upload_metrics):
+            validate_pdf_file(pdf_bytes, filename=filename, content_type=file.content_type)
     except DocumentIngestionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-    extracted_text, extraction_error = await run_in_threadpool(extract_pdf_text, pdf_bytes)
+    with measure_stage("pdf_extraction", metrics=upload_metrics) as extraction_stage:
+        extracted_text, extraction_error = await run_in_threadpool(extract_pdf_text, pdf_bytes)
+        if extracted_text:
+            upload_metrics["character_count"] = len(extracted_text)
+            upload_metrics["page_count"] = extracted_text.count("--- Page ")
+        if extraction_error:
+            extraction_stage.fail("PDFExtractionError")
     if extraction_error:
         raise HTTPException(status_code=400, detail=extraction_error)
 
-    document, job, _file_path = await run_in_threadpool(
-        _upload_and_create_records,
-        authenticated_user,
-        filename,
-        pdf_bytes,
-    )
+    with measure_stage("pdf_storage_and_record_creation", metrics=upload_metrics):
+        document, job, _file_path = await run_in_threadpool(
+            _upload_and_create_records,
+            authenticated_user,
+            filename,
+            pdf_bytes,
+        )
     job_id = str(job["id"])
     document_id = str(document["id"])
     ingestion_status = "pending"
     try:
-        await run_in_threadpool(ingestion_dispatcher.submit, authenticated_user, document_id, job_id)
+        with measure_stage("ingestion_scheduling"):
+            await run_in_threadpool(ingestion_dispatcher.submit, authenticated_user, document_id, job_id)
     except IngestionQueueFull:
         ingestion_status = "failed"
         try:

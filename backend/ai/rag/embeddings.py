@@ -9,13 +9,13 @@ import re
 import threading
 import time
 from typing import Any, Sequence
-import uuid
 
 from google import genai
 from google.genai import types
 
 from backend.core.config import get_settings
 from backend.utils.logger import logger
+from backend.utils.performance import current_request_id, measure_stage
 
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMENSIONS = 768
@@ -217,7 +217,7 @@ def embed_texts(
         return [vec for vec in results if vec is not None]
 
     resolved_client = _resolve_client(client)
-    request_id = str(uuid.uuid4())
+    request_id = current_request_id()
     est_tokens = sum(_estimate_tokens(item) for item in uncached_texts)
     contents_arg: str | list[str] = uncached_texts[0] if len(uncached_texts) == 1 else uncached_texts
     last_error: Exception | None = None
@@ -226,14 +226,29 @@ def embed_texts(
     for attempt in range(max_retries):
         try:
             with _EMBEDDING_LOCK:
-                response = resolved_client.models.embed_content(
+                embedding_metrics = {"batch_size": len(uncached_texts), "cache_hits": cache_hits}
+                with measure_stage(
+                    "embedding_api_request",
+                    provider="Gemini",
                     model=EMBEDDING_MODEL,
-                    contents=contents_arg,
-                    config=types.EmbedContentConfig(
-                        task_type=task_type,
-                        output_dimensionality=EMBEDDING_DIMENSIONS,
-                    ),
-                )
+                    estimated_input_tokens=est_tokens,
+                    retry_count=attempt,
+                    metrics=embedding_metrics,
+                ) as embedding_stage:
+                    try:
+                        response = resolved_client.models.embed_content(
+                            model=EMBEDDING_MODEL,
+                            contents=contents_arg,
+                            config=types.EmbedContentConfig(
+                                task_type=task_type,
+                                output_dimensionality=EMBEDDING_DIMENSIONS,
+                            ),
+                        )
+                    except Exception as exc:
+                        category, _, _ = _classify_embedding_error(exc)
+                        embedding_metrics["rate_limit_event"] = category in {"rate_limit", "daily_quota"}
+                        embedding_stage.fail("RateLimit" if embedding_metrics["rate_limit_event"] else type(exc).__name__)
+                        raise
             embeddings = getattr(response, "embeddings", None)
             if not embeddings or len(embeddings) != len(uncached_texts):
                 raise EmbeddingGenerationError("Gemini returned an unexpected number of embeddings.")
@@ -247,9 +262,9 @@ def embed_texts(
                 _EMBEDDING_METRICS["requests"] += 1
                 _EMBEDDING_METRICS["estimated_tokens"] += est_tokens
             logger.info(
-                "embedding_request request_id=%s document_id=%s provider=Gemini model=%s task_type=%s batch_size=%d cache_hits=%d input_tokens_est=%d duration_ms=%.2f retry_count=%d http_status=200 rate_limit_category=none reset_at=none status=success",
+                "embedding_request request_id=%s document_id_present=%s provider=Gemini model=%s task_type=%s batch_size=%d cache_hits=%d input_tokens_est=%d duration_ms=%.2f retry_count=%d http_status=200 rate_limit_category=none reset_at=none status=success",
                 request_id,
-                document_id or "-",
+                bool(document_id),
                 EMBEDDING_MODEL,
                 task_type,
                 len(uncached_texts),
@@ -270,9 +285,9 @@ def embed_texts(
                     _EMBEDDING_METRICS["last_reset_at"] = reset_at
             retryable = category not in {"authentication", "daily_quota"}
             logger.warning(
-                "embedding_request request_id=%s document_id=%s provider=Gemini model=%s task_type=%s batch_size=%d cache_hits=%d input_tokens_est=%d duration_ms=%.2f retry_count=%d http_status=%s rate_limit_category=%s reset_at=%s status=failure",
+                "embedding_request request_id=%s document_id_present=%s provider=Gemini model=%s task_type=%s batch_size=%d cache_hits=%d input_tokens_est=%d duration_ms=%.2f retry_count=%d http_status=%s rate_limit_category=%s reset_at=%s status=failure",
                 request_id,
-                document_id or "-",
+                bool(document_id),
                 EMBEDDING_MODEL,
                 task_type,
                 len(uncached_texts),

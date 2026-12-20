@@ -9,6 +9,7 @@ from functools import lru_cache
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from collections import deque
+import httpx
 
 from dotenv import load_dotenv
 from backend.utils.performance import log_stage, measure_stage
@@ -19,6 +20,93 @@ load_dotenv()
 _PROVIDER_USAGE = threading.local()
 
 
+class ProviderQueueTimeoutError(TimeoutError):
+    """Raised when a provider's local concurrency queue stays full too long."""
+
+
+class _GeminiPhaseTimeoutClient(httpx.Client):
+    """Preserve connect/read timeout phases despite Gemini's scalar request timeout."""
+
+    def __init__(self, timeout: httpx.Timeout, **kwargs):
+        self._phase_timeout = timeout
+        super().__init__(timeout=timeout, **kwargs)
+
+    def build_request(self, *args, **kwargs):
+        # google-genai passes one scalar HttpOptions timeout on every request.
+        if kwargs.get("timeout") is not None:
+            kwargs["timeout"] = self._phase_timeout
+        return super().build_request(*args, **kwargs)
+
+
+class OpenRouterHTTPError(RuntimeError):
+    """HTTP failure with bounded, sanitized diagnostics for provider management."""
+
+    def __init__(self, status_code, details=None, headers=None):
+        self.status_code = status_code
+        self.rate_limit_headers = _allowlisted_rate_headers(headers)
+        self.details = _sanitize_openrouter_details(details)
+        self.rate_limit_classification = _classify_openrouter_rate_limit(status_code, self.details)
+        super().__init__(f"OpenRouter HTTP {status_code} ({self.rate_limit_classification})")
+
+
+_OPENROUTER_RATE_HEADERS = frozenset({
+    "retry-after", "x-ratelimit-limit", "x-ratelimit-remaining",
+    "x-ratelimit-reset", "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests", "x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-tokens",
+})
+
+
+def _allowlisted_rate_headers(headers):
+    normalized = _normalized_headers(headers or {})
+    return {key: normalized[key][:128] for key in _OPENROUTER_RATE_HEADERS if key in normalized}
+
+
+def _sanitize_openrouter_details(details):
+    if not isinstance(details, dict):
+        return {}
+    error = details.get("error", details)
+    if not isinstance(error, dict):
+        return {}
+    safe = {}
+    for key in ("code", "type", "message"):
+        value = error.get(key)
+        if isinstance(value, (str, int, float)):
+            text = str(value)
+            text = re.sub(r"(?i)(bearer\s+|api[_ -]?key[=: ]+)[^\s,;]+", r"\1[redacted]", text)
+            text = re.sub(r"\borg_[A-Za-z0-9_-]+\b", "[redacted organization]", text)
+            text = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[redacted email]", text)
+            text = re.sub(r"(?<!\w)[A-Za-z0-9_-]{32,}(?!\w)", "[redacted token]", text)
+            safe[key] = text[:240]
+    return safe
+
+
+def _classify_openrouter_rate_limit(status_code, details):
+    if status_code != 429:
+        return None
+    text = " ".join(str(value) for value in details.values()).casefold()
+    if any(term in text for term in ("insufficient_quota", "account quota", "spending limit", "credits exhausted", "billing_no_api_budget")):
+        return "account_quota"
+    if any(term in text for term in ("tokens per minute", "tokens_per_minute", "tpm", "token limit")):
+        return "tpm_limit"
+    if any(term in text for term in ("requests per minute", "requests_per_minute", "rpm")):
+        return "rpm_limit"
+    if any(term in text for term in ("concurrent", "parallel requests", "simultaneous")):
+        return "concurrency_limit"
+    return "rate_limit_unknown"
+
+
+def _raise_openrouter_http_error(response):
+    if getattr(response, "status_code", 200) < 400:
+        return
+    details = {}
+    try:
+        details = response.json()
+    except Exception:
+        pass
+    raise OpenRouterHTTPError(response.status_code, details, getattr(response, "headers", None))
+
+
 def get_last_provider_metrics() -> dict:
     """Return thread-local token and timing metrics from the most recent provider call."""
     return dict(getattr(_PROVIDER_USAGE, "last", {}) or {})
@@ -26,8 +114,12 @@ def get_last_provider_metrics() -> dict:
 
 def _capture_provider_usage(response):
     """Keep token counts only; provider response content is never logged here."""
-    usage = getattr(response, "usage_metadata", None) or getattr(response, "usage", None)
-    metadata = getattr(response, "response_metadata", None)
+    if isinstance(response, dict):
+        usage = response.get("usage_metadata") or response.get("usage")
+        metadata = response.get("response_metadata")
+    else:
+        usage = getattr(response, "usage_metadata", None) or getattr(response, "usage", None)
+        metadata = getattr(response, "response_metadata", None)
     if isinstance(metadata, dict):
         usage = usage or metadata.get("token_usage") or metadata.get("usage")
     if not isinstance(usage, dict):
@@ -198,37 +290,27 @@ def _stream_with_mistral(prompt, max_tokens, api_key, model):
 
 def _generate_with_openrouter(prompt, max_tokens, api_key, model):
     client = _openrouter_client(api_key)
-    models_to_try = [model, *_configured_openrouter_fallbacks(model)]
-    last_error = None
-    for candidate_model in models_to_try:
-        try:
-            response = client.post(
-                "/chat/completions",
-                json={
-                    "model": candidate_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": max_tokens,
-                },
-            )
-            response.raise_for_status()
-            payload = response.json()
-            _capture_provider_usage(payload)
-            choices = payload.get("choices") or []
-            if not choices:
-                raise ValueError("OpenRouter returned no completion choices.")
-            choice = choices[0]
-            finish_reason = choice.get("finish_reason")
-            _capture_finish_reason(finish_reason)
-            if _is_truncated_finish_reason(finish_reason):
-                raise ProviderOutputTruncatedError("OpenRouter stopped at its output token limit.")
-            message = choice.get("message") or {}
-            return message.get("content")
-        except Exception as exc:
-            last_error = exc
-            category = _error_category(exc)
-            if category in {"account_quota", "billing", "authentication"} or candidate_model == models_to_try[-1]:
-                raise
-    raise last_error
+    response = client.post(
+        "/chat/completions",
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+        },
+    )
+    _raise_openrouter_http_error(response)
+    payload = response.json()
+    _capture_provider_usage(payload)
+    choices = payload.get("choices") or []
+    if not choices:
+        raise ValueError("OpenRouter returned no completion choices.")
+    choice = choices[0]
+    finish_reason = choice.get("finish_reason")
+    _capture_finish_reason(finish_reason)
+    if _is_truncated_finish_reason(finish_reason):
+        raise ProviderOutputTruncatedError("OpenRouter stopped at its output token limit.")
+    message = choice.get("message") or {}
+    return message.get("content")
 
 
 def _stream_with_openrouter(prompt, max_tokens, api_key, model):
@@ -243,7 +325,7 @@ def _stream_with_openrouter(prompt, max_tokens, api_key, model):
             "stream": True,
         },
     ) as response:
-        response.raise_for_status()
+        _raise_openrouter_http_error(response)
         for raw_line in response.iter_lines():
             if not raw_line:
                 continue
@@ -266,15 +348,6 @@ def _stream_with_openrouter(prompt, max_tokens, api_key, model):
             text = delta.get("content")
             if text:
                 yield text
-
-
-def _configured_openrouter_fallbacks(primary_model: str) -> list[str]:
-    """Return explicitly configured OpenRouter fallback model IDs only (never unverified auto-selection)."""
-    raw = os.getenv("OPENROUTER_FALLBACK_MODELS", "").strip()
-    if not raw:
-        return []
-    models = [item.strip() for item in raw.split(",") if item.strip() and item.strip() != primary_model]
-    return models
 
 
 _PROVIDERS = (
@@ -326,7 +399,8 @@ def _gemini_client(api_key):
 @lru_cache(maxsize=12)
 def _groq_client(api_key):
     from groq import Groq
-    return _track_client(Groq(api_key=api_key, timeout=_provider_timeout_seconds(), max_retries=0))
+    timeout = _provider_http_timeout("Groq")
+    return _track_client(Groq(api_key=api_key, timeout=timeout, max_retries=0))
 
 
 @lru_cache(maxsize=12)
@@ -336,7 +410,7 @@ def _openrouter_client(api_key):
     return _track_client(
         httpx.Client(
             base_url=base_url,
-            timeout=_provider_timeout_seconds(),
+            timeout=_provider_http_timeout("OpenRouter"),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
@@ -351,7 +425,7 @@ def _mistral_client(model, api_key, max_tokens):
     from langchain_mistralai import ChatMistralAI
     return _track_client(ChatMistralAI(model=model, api_key=api_key, max_tokens=max_tokens,
                                        temperature=0.3, max_retries=0,
-                                       timeout=_provider_timeout_seconds()))
+                                       timeout=int(_provider_timeouts("Mistral")["read"])))
 
 
 def _provider_concurrency_limit(name: str) -> int:
@@ -406,10 +480,37 @@ def close_provider_clients():
 
 
 def _provider_timeout_seconds():
+    """Backward-compatible shared response timeout accessor."""
+    return _timeout_setting("AI_REQUEST_TIMEOUT_SECONDS", 30.0, 5.0, 120.0)
+
+
+def _timeout_setting(name: str, default: float, minimum: float, maximum: float) -> float:
     try:
-        return max(5.0, min(float(os.getenv("AI_REQUEST_TIMEOUT_SECONDS", "30")), 120.0))
-    except ValueError:
-        return 30.0
+        return max(minimum, min(float(os.getenv(name, str(default))), maximum))
+    except (TypeError, ValueError):
+        return default
+
+
+def _provider_timeouts(provider_name: str) -> dict[str, float]:
+    """Resolve provider-specific phase timeouts with legacy shared fallbacks."""
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", provider_name).upper()
+    common_connect = _timeout_setting("AI_CONNECT_TIMEOUT_SECONDS", 5.0, 1.0, 120.0)
+    common_read = _provider_timeout_seconds()
+    connect = _timeout_setting(f"{prefix}_CONNECT_TIMEOUT_SECONDS", common_connect, 1.0, 120.0)
+    read = _timeout_setting(f"{prefix}_READ_TIMEOUT_SECONDS", common_read, 5.0, 120.0)
+    return {"connect": connect, "read": read, "write": read, "pool": connect}
+
+
+def _provider_http_timeout(provider_name: str) -> httpx.Timeout:
+    """Build the split timeout understood by the HTTPX-based provider clients."""
+    return httpx.Timeout(**_provider_timeouts(provider_name))
+
+
+def _provider_queue_timeout_seconds(provider_name: str) -> float:
+    """Return a bounded provider-specific wait for local concurrency capacity."""
+    prefix = re.sub(r"[^A-Za-z0-9]+", "_", provider_name).upper()
+    common = _timeout_setting("AI_PROVIDER_QUEUE_TIMEOUT_SECONDS", 5.0, 0.05, 60.0)
+    return _timeout_setting(f"{prefix}_PROVIDER_QUEUE_TIMEOUT_SECONDS", common, 0.05, 60.0)
 
 
 def _estimate_input_tokens(text: str) -> int:
@@ -418,9 +519,17 @@ def _estimate_input_tokens(text: str) -> int:
 
 
 def _gemini_http_options(types):
-    """Apply a finite timeout and disable hidden SDK retries for bounded fallback."""
+    """Apply distinct HTTPX connect/read timeouts and disable hidden SDK retries."""
+    timeout_values = _provider_timeouts("Gemini")
+    phase_timeout = httpx.Timeout(**timeout_values)
+    options = {"timeout": int(timeout_values["read"] * 1000)}
+    try:
+        options["httpx_client"] = _track_client(_GeminiPhaseTimeoutClient(phase_timeout))
+    except Exception as exc:
+        # Keep the SDK's regular client fallback if a custom client cannot initialize.
+        logger.warning("gemini_split_timeout_client_unavailable error_type=%s", type(exc).__name__)
     return types.HttpOptions(
-        timeout=_provider_timeout_seconds() * 1000,
+        **options,
         retry_options=types.HttpRetryOptions(attempts=1),
     )
 
@@ -468,7 +577,7 @@ def _advertised_retry_delay(error, maximum):
     """Read provider reset hints without applying the short transient retry cap."""
     status_code = _error_status_code(error)
     response = getattr(error, "response", None)
-    headers = _normalized_headers(getattr(response, "headers", {}) or {})
+    headers = getattr(error, "rate_limit_headers", None) or _normalized_headers(getattr(response, "headers", {}) or {})
     candidates = (
         headers.get("retry-after"),
         headers.get("x-ratelimit-reset-tokens"),
@@ -521,7 +630,7 @@ def _parse_retry_time(value):
 def _rate_limit_cooldown_seconds(error):
     """Avoid another call until provider reset, or a bounded default if absent."""
     response = getattr(error, "response", None)
-    headers = _normalized_headers(getattr(response, "headers", {}) or {})
+    headers = getattr(error, "rate_limit_headers", None) or _normalized_headers(getattr(response, "headers", {}) or {})
     for header in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
         seconds = _parse_retry_time(headers.get(header))
         if seconds is not None:
@@ -584,10 +693,24 @@ def _max_rate_limit_cooldown_seconds():
 
 
 def _error_category(error):
+    if isinstance(error, ProviderQueueTimeoutError):
+        return "queue_timeout"
+    if isinstance(error, OpenRouterHTTPError):
+        classified = {
+            "account_quota": "account_quota",
+            "tpm_limit": "tpm_rate_limit",
+            "rpm_limit": "rpm_rate_limit",
+            "concurrency_limit": "concurrency_limit",
+            "rate_limit_unknown": "rate_limit",
+        }.get(error.rate_limit_classification)
+        if classified:
+            return classified
     status = getattr(error, "status_code", None)
     response = getattr(error, "response", None)
     status = status or getattr(response, "status_code", None) or getattr(error, "code", None)
     message = str(error).casefold()
+    if isinstance(error, OpenRouterHTTPError):
+        message = f"{message} {' '.join(str(value) for value in error.details.values()).casefold()}"
     if response is not None and hasattr(response, "text"):
         try:
             message = f"{message} {str(response.text).casefold()}"
@@ -625,6 +748,11 @@ def _error_category(error):
         return "upstream_capacity"
     if status == 400:
         return "invalid_request"
+    error_type = type(error).__name__.casefold()
+    if "connecttimeout" in error_type or "connect timeout" in message:
+        return "connection_timeout"
+    if "readtimeout" in error_type or "read timeout" in message:
+        return "read_timeout"
     if status == 504 or isinstance(error, (TimeoutError,)) or "deadline_exceeded" in message or "timed out" in message:
         return "timeout"
     if status in {500, 502, 503, 520, 522, 524, 529}:
@@ -705,14 +833,27 @@ def _record_provider_result(name, success, category=None, error=None, duration_m
                 "reset_at": _reset_at_iso(delay),
                 "reset_estimated": _retry_delay(error) is None if error is not None else True,
             }
-        elif category in {"authentication", "provider_unavailable", "upstream_capacity", "timeout", "provider_error"}:
+        elif category in {
+            "authentication", "provider_unavailable", "upstream_capacity", "timeout",
+            "connection_timeout", "read_timeout", "provider_error",
+        }:
             failures += 1
             _CIRCUITS[name] = (failures, time.monotonic() + 30 if failures >= 3 else 0.0)
 
 
-def _attempt_count():
+def _attempt_count(provider_name: str | None = None):
+    provider_key = (
+        f"{re.sub(r'[^A-Za-z0-9]+', '_', provider_name).upper()}_MAX_ATTEMPTS"
+        if provider_name
+        else "AI_PROVIDER_MAX_ATTEMPTS"
+    )
+    raw_value = os.getenv(provider_key)
+    provider_override = raw_value is not None
+    if raw_value is None and provider_key != "AI_PROVIDER_MAX_ATTEMPTS":
+        raw_value = os.getenv("AI_PROVIDER_MAX_ATTEMPTS", "2")
     try:
-        return max(1, min(int(os.getenv("AI_PROVIDER_MAX_ATTEMPTS", "2")), 3))
+        maximum = 3 if provider_override or (provider_name or "").casefold() != "gemini" else 2
+        return max(1, min(int(raw_value or "2"), maximum))
     except ValueError:
         return 2
 
@@ -787,11 +928,31 @@ def clear_provider_metrics() -> None:
         _TPM_WINDOWS.clear()
 
 
-def _acquire_provider_lock(lock):
-    """Acquire a provider semaphore and return the queue wait duration in ms."""
+def _acquire_provider_lock(lock, provider_name: str):
+    """Acquire a provider slot with a bounded wait and return elapsed queue time."""
     wait_started = time.perf_counter()
-    lock.acquire()
-    return (time.perf_counter() - wait_started) * 1000
+    acquired = lock.acquire(timeout=_provider_queue_timeout_seconds(provider_name))
+    elapsed_ms = (time.perf_counter() - wait_started) * 1000
+    if not acquired:
+        error = ProviderQueueTimeoutError(
+            f"{provider_name} concurrency queue timed out after {elapsed_ms:.2f} ms."
+        )
+        error.wait_ms = elapsed_ms
+        raise error
+    return elapsed_ms
+
+
+def _log_provider_skip(provider_name: str, model: str, reason: str, fallback_count: int) -> None:
+    """Record an unavailable configured provider without affecting breaker state."""
+    log_stage(
+        "provider_skipped",
+        0.0,
+        success=False,
+        provider=provider_name,
+        model=model,
+        failure_category=reason,
+        fallback_count=fallback_count,
+    )
 
 
 def _run_provider(
@@ -804,15 +965,18 @@ def _run_provider(
     fallback_count,
     agent_name,
     fallback_duration_ms=0.0,
+    fallback_started_at=None,
 ):
     name = provider["name"]
-    attempts = min(_attempt_count(), 2) if name.casefold() == "gemini" else _attempt_count()
+    provider_sequence_started = time.perf_counter()
+    attempts = _attempt_count(name)
     last_error = None
     retry_duration_ms = 0.0
     for attempt in range(attempts):
         started = time.perf_counter()
         category = "success"
         queue_wait_ms = 0.0
+        attempt_ms = 0.0
         try:
             provider_max_tokens = (
                 _groq_output_budget(prompt, max_tokens) if name.casefold() == "groq" else max_tokens
@@ -820,7 +984,7 @@ def _run_provider(
             _reserve_provider_tokens(name, model, _estimate_input_tokens(prompt))
             _PROVIDER_USAGE.last = {}
             lock = _PROVIDER_LOCKS.setdefault(name, threading.BoundedSemaphore(_provider_concurrency_limit(name)))
-            queue_wait_ms = _acquire_provider_lock(lock)
+            queue_wait_ms = _acquire_provider_lock(lock, name)
             try:
                 attempt_started = time.perf_counter()
                 try:
@@ -833,12 +997,16 @@ def _run_provider(
                 raise ValueError("The provider returned an empty response.")
             _record_provider_result(name, True, duration_ms=attempt_ms)
             usage = getattr(_PROVIDER_USAGE, "last", {})
+            completed_fallback_ms = (
+                fallback_duration_ms + (time.perf_counter() - provider_sequence_started) * 1000
+                if fallback_count else 0.0
+            )
             _record_usage_metrics(name, model, usage.get("input_tokens"), usage.get("output_tokens"))
             _PROVIDER_USAGE.last = {
                 **usage,
                 "queue_wait_ms": round(queue_wait_ms, 2),
                 "retry_duration_ms": round(retry_duration_ms, 2),
-                "fallback_duration_ms": round(fallback_duration_ms, 2),
+                "fallback_duration_ms": round(completed_fallback_ms, 2),
                 "retry_count": attempt,
                 "fallback_count": fallback_count,
             }
@@ -850,17 +1018,24 @@ def _run_provider(
                 model=model,
                 queue_wait_ms=queue_wait_ms,
                 retry_duration_ms=retry_duration_ms,
-                fallback_duration_ms=fallback_duration_ms if fallback_count else None,
+                fallback_duration_ms=completed_fallback_ms if fallback_count else None,
                 retry_count=attempt,
                 fallback_count=fallback_count,
+                provider_response_duration_ms=attempt_ms,
+                provider_connection_duration_ms=attempt_ms if category == "connection_timeout" else None,
+                fallback_started_at=fallback_started_at,
+                fallback_completed_at=datetime.now(timezone.utc).isoformat() if fallback_count else None,
+                final_successful_provider=name,
                 input_tokens=usage.get("input_tokens"),
                 output_tokens=usage.get("output_tokens"),
+                estimated_input_tokens=_estimate_input_tokens(prompt),
+                agent_name=agent_name,
                 finish_reason=usage.get("finish_reason"),
             )
             logger.info(
                 "llm_request request_id=%s provider=%s model=%s agent=%s duration_ms=%.2f queue_wait_ms=%.2f retry_duration_ms=%.2f fallback_duration_ms=%.2f input_tokens_actual=%s output_tokens_actual=%s input_tokens_est=%d output_token_limit=%d retry_count=%d fallback_count=%d finish_reason=%s status=success error_category=none",
                 request_id, name, model, agent_name, (time.perf_counter() - started) * 1000,
-                queue_wait_ms, retry_duration_ms, fallback_duration_ms,
+                queue_wait_ms, retry_duration_ms, completed_fallback_ms,
                 usage.get("input_tokens"), usage.get("output_tokens"),
                 _estimate_input_tokens(prompt), max_tokens, attempt, fallback_count,
                 usage.get("finish_reason"),
@@ -869,19 +1044,31 @@ def _run_provider(
         except Exception as error:
             last_error = error
             category = _error_category(error)
+            if category == "queue_timeout":
+                queue_wait_ms = getattr(error, "wait_ms", 0.0)
             attempt_total_ms = (time.perf_counter() - started) * 1000
-            _record_provider_result(name, False, category, error, attempt_total_ms)
+            if category != "queue_timeout":
+                _record_provider_result(name, False, category, error, attempt_ms or attempt_total_ms)
             _record_usage_metrics(
                 name, model, None, None,
-                rate_limited=category in {"rate_limit", "tpm_rate_limit", "rpm_rate_limit", "concurrency_limit", "daily_quota"},
+                rate_limited=category in {
+                    "rate_limit", "tpm_rate_limit", "rpm_rate_limit", "concurrency_limit",
+                    "daily_quota", "account_quota",
+                },
             )
-            retryable = category in {"timeout", "provider_unavailable", "upstream_capacity"}
+            retryable = category in {
+                "timeout", "connection_timeout", "read_timeout", "provider_unavailable", "upstream_capacity"
+            }
             response = getattr(error, "response", None)
             http_status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
-            cooldown = _rate_limit_cooldown_seconds(error) if category == "rate_limit" else None
+            cooldown = (
+                _rate_limit_cooldown_seconds(error)
+                if category in {"rate_limit", "tpm_rate_limit", "rpm_rate_limit", "concurrency_limit"}
+                else _daily_quota_cooldown_seconds(error) if category == "daily_quota" else None
+            )
             log_stage(
                 "provider_attempt",
-                attempt_total_ms,
+                attempt_ms,
                 success=False,
                 provider=name,
                 model=model,
@@ -891,6 +1078,17 @@ def _run_provider(
                 fallback_count=fallback_count,
                 finish_reason=getattr(_PROVIDER_USAGE, "last", {}).get("finish_reason"),
                 failure_category=category,
+                http_status=http_status,
+                provider_response_duration_ms=attempt_ms if category != "queue_timeout" else 0.0,
+                provider_connection_duration_ms=attempt_ms if category == "connection_timeout" else None,
+                queue_timeout=category == "queue_timeout",
+                cooldown_duration_ms=cooldown * 1000 if cooldown is not None else None,
+                fallback_started_at=fallback_started_at,
+                estimated_input_tokens=_estimate_input_tokens(prompt),
+                agent_name=agent_name,
+                metrics={"rate_limit_event": category in {
+                    "rate_limit", "tpm_rate_limit", "rpm_rate_limit", "concurrency_limit", "daily_quota"
+                }},
             )
             logger.warning(
                 "llm_request request_id=%s provider=%s model=%s agent=%s duration_ms=%.2f queue_wait_ms=%.2f input_tokens_est=%d retry_count=%d fallback_count=%d status=failure error_category=%s http_status=%s cooldown_seconds=%s reset_at=%s finish_reason=%s error_type=%s",
@@ -925,11 +1123,14 @@ def generate_ai_response(prompt, max_tokens=2000, provider_order=None, agent_nam
     failures = []
     configured_count = 0
     request_id = str(uuid.uuid4())
-    fallback_started = time.perf_counter()
+    fallback_started = None
+    fallback_started_at = None
 
     for provider in _ordered_providers(provider_order):
         api_key = os.getenv(provider["key_env"], "").strip()
         if not api_key:
+            skipped_model = os.getenv(provider["model_env"], provider["default_model"]).strip() or provider["default_model"]
+            _log_provider_skip(provider["name"], skipped_model, "missing_credentials", len(failures))
             continue
 
         configured_count += 1
@@ -939,19 +1140,27 @@ def generate_ai_response(prompt, max_tokens=2000, provider_order=None, agent_nam
         if not _circuit_available(provider["name"]):
             state = _PROVIDER_AVAILABILITY.get(provider["name"], {})
             reason = state.get("reason", "circuit_open")
+            _log_provider_skip(provider["name"], model, reason, len(failures))
             reset_at = state.get("reset_at")
             reset_text = f"; reset_at={reset_at}" if reset_at else ""
             status_message = state.get("user_message")
             detail = f"; {status_message}" if status_message else ""
             failures.append(f"{provider['name']}: unavailable ({reason}{reset_text}{detail})")
             continue
-        fallback_duration_ms = (time.perf_counter() - fallback_started) * 1000 if failures else 0.0
+        if failures and fallback_started is None:
+            fallback_started = time.perf_counter()
+            fallback_started_at = datetime.now(timezone.utc).isoformat()
+        fallback_duration_ms = (time.perf_counter() - fallback_started) * 1000 if fallback_started else 0.0
         result, error = _run_provider(
-            provider, prompt, max_tokens, api_key, model, request_id, len(failures), agent_name, fallback_duration_ms
+            provider, prompt, max_tokens, api_key, model, request_id, len(failures), agent_name,
+            fallback_duration_ms, fallback_started_at,
         )
         if error is None:
             return result, None, provider["name"]
         else:
+            if fallback_started is None:
+                fallback_started = time.perf_counter()
+                fallback_started_at = datetime.now(timezone.utc).isoformat()
             availability = _PROVIDER_AVAILABILITY.get(provider["name"], {})
             reset_at = availability.get("reset_at")
             if availability.get("status") == "unavailable":
@@ -993,11 +1202,14 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
     failures = []
     configured_count = 0
     request_id = str(uuid.uuid4())
-    fallback_started = time.perf_counter()
+    fallback_started = None
+    fallback_started_at = None
 
     for provider in _ordered_providers(provider_order):
         api_key = os.getenv(provider["key_env"], "").strip()
         if not api_key:
+            skipped_model = os.getenv(provider["model_env"], provider["default_model"]).strip() or provider["default_model"]
+            _log_provider_skip(provider["name"], skipped_model, "missing_credentials", len(failures))
             continue
         configured_count += 1
         model = os.getenv(provider["model_env"], provider["default_model"]).strip()
@@ -1006,18 +1218,24 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
 
         if not _circuit_available(provider["name"]):
             state = _PROVIDER_AVAILABILITY.get(provider["name"], {})
+            _log_provider_skip(provider["name"], model, state.get("reason", "circuit_open"), len(failures))
             reset_text = f"; reset_at={state['reset_at']}" if state.get("reset_at") else ""
             failures.append(
                 f"{provider['name']}: unavailable ({state.get('reason', 'circuit_open')}{reset_text})"
             )
             continue
+        if failures and fallback_started is None:
+            fallback_started = time.perf_counter()
+            fallback_started_at = datetime.now(timezone.utc).isoformat()
         retry_duration_ms = 0.0
-        fallback_duration_ms = (time.perf_counter() - fallback_started) * 1000 if failures else 0.0
-        attempt_limit = min(_attempt_count(), 2) if provider["name"].casefold() == "gemini" else _attempt_count()
+        fallback_duration_ms = (time.perf_counter() - fallback_started) * 1000 if fallback_started else 0.0
+        attempt_limit = _attempt_count(provider["name"])
         for attempt in range(attempt_limit):
             has_output = False
             started = time.perf_counter()
             queue_wait_ms = 0.0
+            provider_started = None
+            attempt_ms = 0.0
             try:
                 _PROVIDER_USAGE.last = {}
                 stream_max_tokens = (
@@ -1029,7 +1247,8 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
                     provider["name"],
                     threading.BoundedSemaphore(_provider_concurrency_limit(provider["name"])),
                 )
-                queue_wait_ms = _acquire_provider_lock(lock)
+                queue_wait_ms = _acquire_provider_lock(lock, provider["name"])
+                provider_started = time.perf_counter()
                 try:
                     chunks = provider["stream"](prompt, stream_max_tokens, api_key, model)
                     for text in chunks:
@@ -1037,9 +1256,18 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
                             continue
                         if not has_output:
                             has_output = True
+                            log_stage(
+                                "provider_first_token_latency",
+                                (time.perf_counter() - provider_started) * 1000,
+                                provider=provider["name"],
+                                model=model,
+                                agent_name=agent_name,
+                                estimated_input_tokens=_estimate_input_tokens(prompt),
+                            )
                             yield {"type": "provider", "provider": provider["name"]}
                         yield {"type": "delta", "content": text}
                 finally:
+                    attempt_ms = (time.perf_counter() - provider_started) * 1000
                     lock.release()
                 if not has_output:
                     raise ValueError("The provider returned an empty response.")
@@ -1048,21 +1276,46 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
                     raise ProviderOutputTruncatedError("Provider stream stopped at its output token limit.")
                 _record_provider_result(
                     provider["name"], True,
-                    duration_ms=(time.perf_counter() - started) * 1000,
+                    duration_ms=attempt_ms,
                 )
                 usage = getattr(_PROVIDER_USAGE, "last", {})
+                completed_fallback_ms = (
+                    fallback_duration_ms + retry_duration_ms + queue_wait_ms + attempt_ms
+                    if failures else 0.0
+                )
                 _PROVIDER_USAGE.last = {
                     **usage,
                     "queue_wait_ms": round(queue_wait_ms, 2),
                     "retry_duration_ms": round(retry_duration_ms, 2),
-                    "fallback_duration_ms": round(fallback_duration_ms, 2),
+                    "fallback_duration_ms": round(completed_fallback_ms, 2),
                     "retry_count": attempt,
                     "fallback_count": len(failures),
                 }
+                log_stage(
+                    "provider_attempt",
+                    attempt_ms,
+                    provider=provider["name"],
+                    model=model,
+                    agent_name=agent_name,
+                    retry_count=attempt,
+                    fallback_count=len(failures),
+                    queue_wait_ms=queue_wait_ms,
+                    retry_duration_ms=retry_duration_ms,
+                    fallback_duration_ms=completed_fallback_ms if failures else None,
+                    provider_response_duration_ms=attempt_ms,
+                    provider_connection_duration_ms=None,
+                    fallback_started_at=fallback_started_at,
+                    fallback_completed_at=datetime.now(timezone.utc).isoformat() if failures else None,
+                    final_successful_provider=provider["name"],
+                    input_tokens=usage.get("input_tokens"),
+                    output_tokens=usage.get("output_tokens"),
+                    estimated_input_tokens=_estimate_input_tokens(prompt),
+                    finish_reason=finish_reason,
+                )
                 logger.info(
                     "llm_stream request_id=%s provider=%s model=%s agent=%s duration_ms=%.2f queue_wait_ms=%.2f retry_duration_ms=%.2f fallback_duration_ms=%.2f input_tokens_actual=%s output_tokens_actual=%s input_tokens_est=%d output_token_limit=%d retry_count=%d fallback_count=%d finish_reason=%s status=success error_category=none",
                     request_id, provider["name"], model, agent_name,
-                    (time.perf_counter() - started) * 1000, queue_wait_ms, retry_duration_ms, fallback_duration_ms,
+                    (time.perf_counter() - started) * 1000, queue_wait_ms, retry_duration_ms, completed_fallback_ms,
                     usage.get("input_tokens"), usage.get("output_tokens"), _estimate_input_tokens(prompt),
                     max_tokens, attempt, len(failures), usage.get("finish_reason"),
                 )
@@ -1070,11 +1323,43 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
                 return
             except Exception as error:
                 category = _error_category(error)
+                if category == "queue_timeout":
+                    queue_wait_ms = getattr(error, "wait_ms", 0.0)
+                elif provider_started is not None:
+                    attempt_ms = (time.perf_counter() - provider_started) * 1000
                 attempt_total_ms = (time.perf_counter() - started) * 1000
-                _record_provider_result(provider["name"], False, category, error, attempt_total_ms)
+                if category != "queue_timeout":
+                    _record_provider_result(provider["name"], False, category, error, attempt_ms or attempt_total_ms)
                 response = getattr(error, "response", None)
                 http_status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
-                cooldown = _rate_limit_cooldown_seconds(error) if category == "rate_limit" else None
+                cooldown = (
+                    _rate_limit_cooldown_seconds(error)
+                    if category in {"rate_limit", "tpm_rate_limit", "rpm_rate_limit", "concurrency_limit"}
+                    else _daily_quota_cooldown_seconds(error) if category == "daily_quota" else None
+                )
+                log_stage(
+                    "provider_attempt",
+                    attempt_ms,
+                    success=False,
+                    provider=provider["name"],
+                    model=model,
+                    agent_name=agent_name,
+                    retry_count=attempt,
+                    fallback_count=len(failures),
+                    queue_wait_ms=queue_wait_ms,
+                    retry_duration_ms=retry_duration_ms,
+                    failure_category=category,
+                    http_status=http_status,
+                    provider_response_duration_ms=attempt_ms if category != "queue_timeout" else 0.0,
+                    provider_connection_duration_ms=attempt_ms if category == "connection_timeout" else None,
+                    queue_timeout=category == "queue_timeout",
+                    cooldown_duration_ms=cooldown * 1000 if cooldown is not None else None,
+                    fallback_started_at=fallback_started_at,
+                    estimated_input_tokens=_estimate_input_tokens(prompt),
+                    metrics={"rate_limit_event": category in {
+                        "rate_limit", "tpm_rate_limit", "rpm_rate_limit", "concurrency_limit", "daily_quota"
+                    }},
+                )
                 logger.warning(
                     "llm_stream request_id=%s provider=%s model=%s agent=%s duration_ms=%.2f queue_wait_ms=%.2f retry_count=%d fallback_count=%d status=failure error_category=%s http_status=%s cooldown_seconds=%s finish_reason=%s error_type=%s",
                     request_id, provider["name"], model, agent_name,
@@ -1086,7 +1371,9 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
                     stream_error = "truncated_output: Provider stream stopped before the JSON response was complete." if category == "truncated_output" else "The response stream was interrupted."
                     yield {"type": "error", "error": stream_error}
                     return
-                if category in {"timeout", "provider_unavailable", "upstream_capacity"} and attempt + 1 < attempt_limit:
+                if category in {
+                    "timeout", "connection_timeout", "read_timeout", "provider_unavailable", "upstream_capacity"
+                } and attempt + 1 < attempt_limit:
                     sleep_seconds = min(0.25 * (2 ** attempt) + random.uniform(0, 0.2), _max_retry_delay_seconds())
                     retry_duration_ms += attempt_total_ms + (sleep_seconds * 1000)
                     time.sleep(sleep_seconds)

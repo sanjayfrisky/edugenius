@@ -6,6 +6,7 @@ from backend.ai.agents.summary_agent.nodes.generate import SUMMARY_PROMPT_TEMPLA
 from backend.ai.llm_client import generate_response
 from backend.ai.agents.summary_agent.state import SummaryState
 from backend.utils import MAX_LECTURE_CHARS, logger, parse_json_response
+from backend.utils.performance import measure_stage
 
 MAX_REPAIR_RESPONSE_CHARS = 16000
 
@@ -114,8 +115,10 @@ def validate_summary_node(state: SummaryState) -> dict[str, Any]:
     provider = state.get("summary_provider")
 
     try:
-        parsed = parse_json_response(raw_response)
-        validated = _validate_summary_payload(parsed)
+        with measure_stage("summary_json_parsing", agent_name="summary"):
+            parsed = parse_json_response(raw_response)
+        with measure_stage("summary_json_validation", agent_name="summary"):
+            validated = _validate_summary_payload(parsed)
         logger.info(
             "Summary Notes Agent succeeded via %s (%d sections, %d glossary terms).",
             provider,
@@ -134,14 +137,18 @@ def validate_summary_node(state: SummaryState) -> dict[str, Any]:
             str(state.get("difficulty") or "Beginner"),
             str(state.get("lecture_text") or ""),
         )
-        repaired_response, repair_error, repair_provider = generate_response(
-            repair_prompt,
-            max_tokens=3000,
-            agent_name="summary_json_repair",
-        )
-        if repair_error or not repaired_response:
-            raise ValueError(repair_error or "Repair provider returned an empty response.")
-        validated = _validate_summary_payload(parse_json_response(repaired_response))
+        with measure_stage("summary_json_repair", agent_name="summary"):
+            repaired_response, repair_error, repair_provider = generate_response(
+                repair_prompt,
+                max_tokens=3000,
+                agent_name="summary_json_repair",
+            )
+            if repair_error or not repaired_response:
+                raise ValueError(repair_error or "Repair provider returned an empty response.")
+            with measure_stage("summary_json_parsing", agent_name="summary"):
+                repaired_payload = parse_json_response(repaired_response)
+            with measure_stage("summary_json_validation", agent_name="summary"):
+                validated = _validate_summary_payload(repaired_payload)
         logger.info(
             "Summary Notes Agent JSON repair succeeded via %s (%d sections).",
             repair_provider,

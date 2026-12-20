@@ -6,6 +6,7 @@ from typing import Any
 from backend.ai.agents.mcq_agent.state import MCQState
 from backend.ai.agents.mcq_agent.nodes.generate import MAX_MCQ_GENERATION_ATTEMPTS
 from backend.utils import logger, parse_json_response
+from backend.utils.performance import measure_stage
 
 _REQUIRED_OPTION_KEYS = ("A", "B", "C", "D")
 
@@ -118,8 +119,10 @@ def validate_mcqs_node(state: MCQState) -> dict[str, Any]:
     provider = state.get("mcq_provider")
 
     try:
-        parsed = parse_json_response(raw_response)
-        validated = _validate_mcqs_payload(parsed, state.get("mcqs_data"))
+        with measure_stage("mcq_json_parsing", agent_name="mcq"):
+            parsed = parse_json_response(raw_response)
+        with measure_stage("mcq_json_validation", agent_name="mcq"):
+            validated = _validate_mcqs_payload(parsed, state.get("mcqs_data"))
         if len(validated) == 20:
             logger.info("MCQ Generation Agent succeeded via %s (20 valid MCQs).", provider)
             return {"mcqs_data": validated, "mcq_error": None}
