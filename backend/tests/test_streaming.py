@@ -49,31 +49,100 @@ class StreamingWorkflowTests(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "done")
 
     def test_rag_endpoint_streams_sources_and_answer(self):
-        def fake_stream(_user, _question, **_kwargs):
+        expected_stages = [
+            "query_embedding", "vector_retrieval", "context_preparation",
+            "generation_start", "generation_streaming", "completed",
+        ]
+
+        def fake_stream(_user, _question, *, stage_callback, **_kwargs):
+            for stage in expected_stages:
+                stage_callback(stage)
             yield {"type": "sources", "sources": [{"source_id": "S1", "page_number": 2}]}
             yield {"type": "delta", "content": "Grounded answer."}
             yield {"type": "done"}
 
-        with patch("backend.routes.rag.stream_answer_with_rag", side_effect=fake_stream):
-            response = self.client.post(
-                "/api/rag/ask",
-                json={"question": "What is in my notes?", "stream": True},
-            )
+        with self.assertLogs("edugenius.rag", level="INFO") as captured:
+            with patch("backend.routes.rag.stream_answer_with_rag", side_effect=fake_stream):
+                response = self.client.post(
+                    "/api/rag/ask",
+                    json={"question": "What is in my notes?", "stream": True},
+                )
 
         self.assertEqual(response.status_code, 200)
+        request_id = response.headers.get("x-request-id")
+        self.assertTrue(request_id)
         events = _events(response)
         self.assertEqual(events[0]["type"], "sources")
         self.assertEqual(events[1]["content"], "Grounded answer.")
         self.assertEqual(events[-1]["type"], "done")
+        log_text = "\n".join(captured.output)
+        self.assertIn(f"request_id={request_id} stage=request_received", log_text)
+        for stage in expected_stages:
+            self.assertIn(f"request_id={request_id} stage={stage}", log_text)
+
+    def test_rag_stream_failure_logs_stage_and_safe_exception_metadata(self):
+        stages = (
+            "query_embedding", "vector_retrieval", "context_preparation",
+            "generation_start", "generation_streaming",
+        )
+        for failure_stage in stages:
+            with self.subTest(stage=failure_stage):
+                def fail_at_stage(_user, _question, *, stage_callback, **_kwargs):
+                    stage_callback(failure_stage)
+                    raise RuntimeError("private prompt and secret token")
+                    yield  # Keep this a generator, matching the real stream.
+
+                with self.assertLogs("edugenius.rag", level="ERROR") as captured:
+                    with patch("backend.routes.rag.stream_answer_with_rag", side_effect=fail_at_stage):
+                        response = self.client.post(
+                            "/api/rag/ask",
+                            json={"question": "What is in my notes?", "stream": True},
+                        )
+
+                events = _events(response)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(events[-1]["type"], "error")
+                self.assertEqual(
+                    events[-1]["error"], "The RAG response stream was interrupted."
+                )
+                log_text = "\n".join(captured.output)
+                self.assertIn(f"stage={failure_stage}", log_text)
+                self.assertIn("exception_type=RuntimeError", log_text)
+                self.assertIn("error_category=", log_text)
+                self.assertNotIn("private prompt", log_text)
+                self.assertNotIn("secret token", log_text)
+
+    def test_rag_provider_error_event_is_logged_without_changing_sse_payload(self):
+        def fail_stream(_user, _question, *, stage_callback, **_kwargs):
+            stage_callback("generation_streaming")
+            yield {"type": "error", "error": "The response stream was interrupted."}
+
+        with self.assertLogs("edugenius.rag", level="WARNING") as captured:
+            with patch("backend.routes.rag.stream_answer_with_rag", side_effect=fail_stream):
+                response = self.client.post(
+                    "/api/rag/ask",
+                    json={"question": "What is in my notes?", "stream": True},
+                )
+
+        self.assertEqual(_events(response)[0]["error"], "The response stream was interrupted.")
+        self.assertIn("stage=generation_streaming", captured.output[-1])
+        self.assertIn("error_category=provider_stream_error", captured.output[-1])
 
     def test_study_pack_endpoint_streams_agent_text_and_final_result(self):
         study_pack = {
             "summary": ["A summary"],
             "sections": [],
-            "mcqs": [],
-            "short_questions": [],
+            "mcqs": [
+                {"question": f"Question {index}?", "options": {"A": "One", "B": "Two", "C": "Three", "D": "Four"},
+                 "answer": "A", "explanation": "The lecture supports this answer."}
+                for index in range(20)
+            ],
+            "short_questions": [
+                {"question": f"Short question {index}?", "answer": "A lecture-based model answer."}
+                for index in range(5)
+            ],
             "glossary": [],
-            "study_order": [],
+            "study_order": ["Core topic"],
         }
 
         def fake_coordinate(_lecture, _difficulty, stream_callback=None):

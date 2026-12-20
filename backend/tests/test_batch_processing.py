@@ -45,7 +45,8 @@ class TestBatchProcessing(unittest.TestCase):
         self.assertEqual(result, {"total_chunks": 100, "processed_chunks": 100, "failed_chunks": 0})
         self.assertEqual(self.insert.call_count, 5)
         self.assertEqual([len(call.args[1]) for call in self.insert.call_args_list], [20] * 5)
-        self.assertEqual(self.update.call_args.kwargs["updates"]["status"], "completed")
+        statuses = [call.kwargs.get("updates", {}).get("status") for call in self.update.call_args_list]
+        self.assertIn("completed", statuses)
 
     def test_progress_is_checkpointed_after_successful_batches(self):
         self.run_processor(_chunks(5), batch_size=2)
@@ -67,8 +68,10 @@ class TestBatchProcessing(unittest.TestCase):
         self.insert.side_effect = RuntimeError("storage unavailable")
         result = self.run_processor(_chunks(2), batch_size=2, max_retries=2)
         self.assertEqual(result["failed_chunks"], 2)
-        self.assertEqual(self.update.call_args.kwargs["updates"]["status"], "failed")
-        self.assertNotIn("storage unavailable", self.update.call_args.kwargs["updates"]["error_message"])
+        updates = [call.kwargs.get("updates", {}) for call in self.update.call_args_list]
+        failure = next(update for update in updates if update.get("status") == "failed")
+        self.assertNotIn("storage unavailable", failure["error_message"])
+        self.assertTrue(any(update.get("failed_stage") == "vector_insertion" for update in updates))
 
     def test_resume_skips_hashes_already_stored_without_duplicate_inserts(self):
         self.existing.return_value = {f"hash-{i}" for i in range(3)}
@@ -84,16 +87,68 @@ class TestBatchProcessing(unittest.TestCase):
         self.assertEqual(result["failed_chunks"], 1)
         self.insert.assert_not_called()
 
+    def test_embedding_failure_records_stage_and_sanitized_diagnostic(self):
+        self.embed.side_effect = RuntimeError("secret-token and provider response")
+        result = self.run_processor(_chunks(1), max_retries=1)
+
+        self.assertEqual(result["failed_chunks"], 1)
+        updates = [call.kwargs.get("updates", {}) for call in self.update.call_args_list]
+        failed = next(update for update in updates if update.get("failed_stage"))
+        self.assertEqual(failed["failed_stage"], "embedding_generation")
+        self.assertEqual(failed["error_category"], "embedding_error")
+        self.assertEqual(failed["diagnostic_message"], "embedding_generation failed (RuntimeError).")
+        self.assertNotIn("secret-token", str(failed))
+        self.assertNotIn("provider response", str(failed))
+        statuses = [update.get("status") for update in updates]
+        self.assertIn("failed", statuses)
+        self.assertNotIn("completed", statuses)
+
+    def test_vector_lookup_failure_is_recorded_before_batch_processing(self):
+        self.existing.side_effect = RuntimeError("private database detail")
+        with self.assertRaises(RuntimeError):
+            self.run_processor(_chunks(1))
+
+        updates = [call.kwargs.get("updates", {}) for call in self.update.call_args_list]
+        failure = next(update for update in updates if update.get("failed_stage"))
+        self.assertEqual(failure["failed_stage"], "vector_lookup")
+        self.assertEqual(failure["error_category"], "vector_lookup_error")
+        self.assertNotIn("private database detail", str(failure))
+
     @patch("backend.routes.ingestion.fetch_ingestion_job")
-    def test_status_endpoint_returns_owned_job_and_hides_missing_jobs(self, fetch_job):
-        fetch_job.return_value = {
+    def test_status_endpoint_reads_legacy_null_and_populated_diagnostics(self, fetch_job):
+        base = {
             "id": "job-1", "document_id": "doc-1", "user_id": "user-1",
-            "status": "processing", "total_chunks": 10, "processed_chunks": 4,
+            "status": "failed", "total_chunks": 0, "processed_chunks": 0,
             "failed_chunks": 0,
         }
-        status = get_ingestion_job_status("job-1", self.user)
-        self.assertEqual(status.processed_chunks, 4)
-        fetch_job.assert_called_once_with(self.user, "job-1")
+        fetch_job.return_value = {
+            **base,
+            "current_stage": None,
+            "failed_stage": None,
+            "error_category": None,
+            "diagnostic_message": None,
+        }
+        legacy_status = get_ingestion_job_status("job-1", self.user)
+        self.assertIsNone(legacy_status.current_stage)
+        self.assertIsNone(legacy_status.failed_stage)
+        self.assertIsNone(legacy_status.error_category)
+        self.assertIsNone(legacy_status.diagnostic_message)
+
+        fetch_job.return_value = {
+            **base,
+            "current_stage": "pdf_extraction",
+            "failed_stage": "pdf_extraction",
+            "error_category": "pdf_parse_error",
+            "diagnostic_message": "pdf_extraction failed (PdfReadError).",
+        }
+        populated_status = get_ingestion_job_status("job-1", self.user)
+        self.assertEqual(populated_status.current_stage, "pdf_extraction")
+        self.assertEqual(populated_status.failed_stage, "pdf_extraction")
+        self.assertEqual(populated_status.error_category, "pdf_parse_error")
+        self.assertEqual(populated_status.diagnostic_message, "pdf_extraction failed (PdfReadError).")
+        self.assertEqual(fetch_job.call_count, 2)
+        self.assertTrue(all(call.args == (self.user, "job-1") for call in fetch_job.call_args_list))
+
         fetch_job.return_value = None
         with self.assertRaises(HTTPException) as ctx:
             get_ingestion_job_status("other-user-job", self.user)

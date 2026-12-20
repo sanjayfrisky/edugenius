@@ -11,6 +11,7 @@ from storage3.exceptions import StorageApiError
 
 from backend.core.security import AuthenticatedUser, get_current_user
 from backend.main import app
+from modules.pdf_extractor import extract_pdf_text
 
 
 def _build_pdf_bytes(text: str = "Lecture 1: Introduction to Operating Systems.") -> bytes:
@@ -81,6 +82,26 @@ class TestPdfUploadEndpoint(unittest.TestCase):
             {"content-type": "application/pdf", "upsert": "false"},
         )
         mock_submit.assert_called_once_with(self.user, "doc-1", "job-1")
+
+    @patch("backend.routes.pdf.extract_pdf_text")
+    def test_upload_parser_error_is_generic_and_does_not_expose_internal_details(self, mock_extract):
+        mock_extract.return_value = (None, "The PDF could not be read. Please check the file and try again.")
+        response = self.client.post(
+            "/api/upload-pdf",
+            files={"file": ("lecture.pdf", self.pdf_bytes, "application/pdf")},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json()["detail"],
+            "The PDF could not be read. Please check the file and try again.",
+        )
+        self.assertNotIn("C:\\\\", response.text)
+        self.assertNotIn("Traceback", response.text)
+
+    def test_pdf_parser_returns_safe_error_for_malformed_pdf(self):
+        text, error = extract_pdf_text(b"%PDF-1.4 malformed parser input")
+        self.assertIsNone(text)
+        self.assertEqual(error, "The PDF could not be read. Please check the file and try again.")
 
     @patch("backend.routes.pdf.create_study_document")
     @patch("backend.routes.pdf.get_user_storage_client")

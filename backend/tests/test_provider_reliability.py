@@ -398,10 +398,23 @@ class ProviderReliabilityTests(unittest.TestCase):
         self.assertEqual(result, "complete")
         self.assertEqual(received[1]["max_tokens"], 321)
 
-    def test_default_provider_priority_is_gemini_groq_openrouter_with_nemotron_model(self):
+    def test_default_provider_priority_is_gemini_groq_openrouter_with_approved_model(self):
         order = ai._ordered_providers()
         self.assertEqual([p["name"] for p in order], ["Gemini", "Groq", "OpenRouter"])
         self.assertEqual(order[2]["default_model"], "nvidia/nemotron-3-super-120b-a12b:free")
+
+    def test_openrouter_default_model_is_consistent_in_settings_and_provider_manager(self):
+        from backend.core.config import get_settings
+
+        get_settings.cache_clear()
+        try:
+            with patch.dict("os.environ", {}, clear=True):
+                settings = get_settings()
+                provider = next(item for item in ai._PROVIDERS if item["name"] == "OpenRouter")
+                self.assertEqual(settings.openrouter_model, "nvidia/nemotron-3-super-120b-a12b:free")
+                self.assertEqual(provider["default_model"], settings.openrouter_model)
+        finally:
+            get_settings.cache_clear()
 
     def test_gemini_succeeds_without_fallback(self):
         groq_calls = []
@@ -415,6 +428,26 @@ class ProviderReliabilityTests(unittest.TestCase):
         self.assertEqual(result, ("gemini ok", None, "Gemini"))
         self.assertEqual(groq_calls, [])
         self.assertEqual(openrouter_calls, [])
+
+    def test_all_provider_failure_returns_safe_error_and_preserves_latency_metadata(self):
+        def failed(name):
+            def invoke(*_args):
+                raise RuntimeError(f"{name} unavailable")
+            return invoke
+
+        providers = [
+            self.provider("Gemini", failed("Gemini")),
+            self.provider("Groq", failed("Groq")),
+            self.provider("OpenRouter", failed("OpenRouter")),
+        ]
+        result = self.run_with(providers)
+        self.assertIsNone(result[0])
+        self.assertIn("All configured AI providers failed", result[1])
+        self.assertIn("Gemini [provider_error]", result[1])
+        self.assertIn("Groq [provider_error]", result[1])
+        self.assertIn("OpenRouter [provider_error]", result[1])
+        self.assertIsNone(result[2])
+        self.assertTrue(all(ai._PROVIDER_LATENCIES[name] >= 0 for name in ("Gemini", "Groq", "OpenRouter")))
 
     def test_gemini_daily_quota_falls_back_to_groq_and_recovers_after_reset(self):
         gemini_calls = []
@@ -496,11 +529,18 @@ class ProviderReliabilityTests(unittest.TestCase):
 
         fake_client = types.SimpleNamespace(post=post, close=lambda: None)
         with patch.object(ai, "_openrouter_client", return_value=fake_client), patch.dict(
-            "os.environ", {"OPENROUTER_API_KEY": "mock", "AI_PROVIDER_ORDER": "OpenRouter", "OPENROUTER_FALLBACK_MODELS": ""}
+            "os.environ", {
+                "OPENROUTER_API_KEY": "mock",
+                "OPENROUTER_MODEL": "nvidia/nemotron-3-super-120b-a12b:free",
+                "AI_PROVIDER_ORDER": "OpenRouter",
+                "OPENROUTER_FALLBACK_MODELS": "",
+            }
         ):
             res = ai.generate_ai_response("hello")
         self.assertEqual(res, ("or answer", None, "OpenRouter"))
         self.assertEqual(seen_models, ["nvidia/nemotron-3-super-120b-a12b:free"])
+        self.assertEqual(ai.get_last_provider_metrics()["input_tokens"], 10)
+        self.assertEqual(ai.get_last_provider_metrics()["output_tokens"], 5)
 
         account_err = RuntimeError("insufficient credits")
         account_err.status_code = 402
@@ -508,6 +548,233 @@ class ProviderReliabilityTests(unittest.TestCase):
         upstream_err.status_code = 502
         self.assertEqual(ai._error_category(account_err), "billing")
         self.assertEqual(ai._error_category(upstream_err), "upstream_capacity")
+
+    def test_openrouter_429_classification_allowlists_headers_and_sanitizes_details(self):
+        cases = {
+            "insufficient_quota": "account_quota",
+            "tokens per minute exceeded": "tpm_limit",
+            "requests_per_minute exceeded": "rpm_limit",
+            "too many concurrent requests": "concurrency_limit",
+            "temporary capacity": "rate_limit_unknown",
+        }
+        for message, expected in cases.items():
+            with self.subTest(expected=expected):
+                error = ai.OpenRouterHTTPError(
+                    429,
+                    {"error": {"code": "rate_limit", "message": message + " bearer sk-secret-value"}},
+                    {"Retry-After": "12", "Authorization": "Bearer private", "X-RateLimit-Reset-Tokens": "9s"},
+                )
+                self.assertEqual(error.rate_limit_classification, expected)
+                self.assertEqual(error.rate_limit_headers, {"retry-after": "12", "x-ratelimit-reset-tokens": "9s"})
+                self.assertNotIn("sk-secret-value", str(error.details))
+                self.assertNotIn("private", str(error.rate_limit_headers))
+
+    def test_openrouter_error_handles_missing_headers_and_invalid_reset_values(self):
+        error = ai.OpenRouterHTTPError(429, {"error": {"message": "unknown limit"}})
+        self.assertEqual(error.rate_limit_headers, {})
+        self.assertEqual(ai._rate_limit_cooldown_seconds(error), ai._default_rate_limit_cooldown_seconds())
+        error.rate_limit_headers = {"retry-after": "not-a-date", "x-ratelimit-reset-tokens": "NaN"}
+        self.assertEqual(ai._rate_limit_cooldown_seconds(error), ai._default_rate_limit_cooldown_seconds())
+
+    def test_openrouter_adapter_preserves_http_diagnostics_without_response_body_in_exception(self):
+        class Response:
+            status_code = 429
+            headers = {"Retry-After": "7", "Set-Cookie": "private=secret"}
+            def json(self):
+                return {"error": {"code": "rate_limit", "message": "requests per minute limit"}}
+        client = types.SimpleNamespace(post=lambda *_args, **_kwargs: Response())
+        with patch.object(ai, "_openrouter_client", return_value=client):
+            with self.assertRaises(ai.OpenRouterHTTPError) as caught:
+                ai._generate_with_openrouter("sensitive prompt", 20, "mock-key", "nvidia/nemotron-3-super-120b-a12b:free")
+        self.assertEqual(caught.exception.status_code, 429)
+        self.assertEqual(caught.exception.rate_limit_headers, {"retry-after": "7"})
+        self.assertEqual(caught.exception.rate_limit_classification, "rpm_limit")
+        self.assertNotIn("sensitive prompt", str(caught.exception))
+
+    def test_openrouter_429_cools_provider_and_falls_back_without_immediate_retry(self):
+        calls = []
+        def limited(*_args):
+            calls.append("OpenRouter")
+            raise ai.OpenRouterHTTPError(429, {"error": {"message": "unknown limit"}}, {"Retry-After": "20"})
+        providers = [self.provider("OpenRouter", limited), self.provider("Groq", lambda *_: "fallback")]
+        result = self.run_with(providers, env={"AI_PROVIDER_MAX_ATTEMPTS": "3"})
+        self.assertEqual(result, ("fallback", None, "Groq"))
+        self.assertEqual(calls, ["OpenRouter"])
+        state = ai.get_provider_availability()["OpenRouter"]
+        self.assertEqual(state["rate_limit_category"], "rate_limit")
+        self.assertFalse(ai._circuit_available("OpenRouter"))
+
+    def test_openrouter_404_quarantines_model_without_retrying_another_model(self):
+        calls = []
+
+        class FakeResponse:
+            status_code = 404
+            text = "model not found"
+            headers = {}
+
+            def raise_for_status(self):
+                error = RuntimeError("HTTP 404: model not found")
+                error.status_code = self.status_code
+                error.response = self
+                raise error
+
+        class FakeClient:
+            def post(self, path, json=None):
+                calls.append((path, json["model"]))
+                return FakeResponse()
+
+        provider = next(item for item in ai._PROVIDERS if item["name"] == "OpenRouter")
+        with patch.object(ai, "_openrouter_client", return_value=FakeClient()), patch.dict(
+            "os.environ",
+            {
+                provider["key_env"]: "mock-key",
+                provider["model_env"]: "nvidia/nemotron-3-super-120b-a12b:free",
+                "AI_PROVIDER_ORDER": "OpenRouter",
+                "OPENROUTER_FALLBACK_MODELS": "must-not-be-used/model",
+            },
+        ):
+            result = ai.generate_ai_response("Return a short greeting.", max_tokens=32)
+            state = ai.get_provider_availability()["OpenRouter"]
+            second_result = ai.generate_ai_response("Return a short greeting.", max_tokens=32)
+
+        self.assertIsNone(result[0])
+        self.assertIn("configured_model_unavailable", result[1])
+        self.assertEqual(calls, [("/chat/completions", "nvidia/nemotron-3-super-120b-a12b:free")])
+        self.assertEqual(state["status"], "unavailable")
+        self.assertTrue(state["requires_revalidation"])
+        self.assertIn("unavailable", second_result[1])
+        not_found = RuntimeError("HTTP 404: model not found")
+        not_found.status_code = 404
+        self.assertEqual(ai._error_category(not_found), "model_unavailable")
+
+    def test_openrouter_quarantine_requires_successful_revalidation(self):
+        with ai._CIRCUIT_LOCK:
+            ai._CIRCUITS["OpenRouter"] = (1, float("inf"))
+            ai._PROVIDER_AVAILABILITY["OpenRouter"] = {
+                "status": "unavailable", "reason": "configured_model_unavailable",
+                "requires_revalidation": True,
+            }
+        with self.assertRaises(ValueError):
+            ai.revalidate_provider("OpenRouter", verification_succeeded=False)
+        self.assertFalse(ai._circuit_available("OpenRouter"))
+        ai.revalidate_provider("OpenRouter", verification_succeeded=True)
+        self.assertTrue(ai._circuit_available("OpenRouter"))
+        self.assertEqual(ai.get_provider_availability()["OpenRouter"]["reason"], "configuration_revalidated")
+
+    def test_provider_specific_connect_and_read_timeouts_keep_legacy_read_default(self):
+        with patch.dict("os.environ", {
+            "AI_REQUEST_TIMEOUT_SECONDS": "30",
+            "AI_CONNECT_TIMEOUT_SECONDS": "8",
+            "GEMINI_CONNECT_TIMEOUT_SECONDS": "3",
+            "GEMINI_READ_TIMEOUT_SECONDS": "45",
+            "GROQ_READ_TIMEOUT_SECONDS": "18",
+        }, clear=False):
+            self.assertEqual(ai._provider_timeouts("Gemini")["connect"], 3)
+            self.assertEqual(ai._provider_timeouts("Gemini")["read"], 45)
+            self.assertEqual(ai._provider_timeouts("Groq")["connect"], 8)
+            self.assertEqual(ai._provider_timeouts("Groq")["read"], 18)
+            self.assertEqual(ai._provider_timeouts("OpenRouter")["read"], 30)
+
+    def test_gemini_http_client_preserves_distinct_connection_and_read_timeouts(self):
+        from google.genai import types as genai_types
+
+        with patch.dict("os.environ", {
+            "GEMINI_CONNECT_TIMEOUT_SECONDS": "2",
+            "GEMINI_READ_TIMEOUT_SECONDS": "37",
+        }, clear=False):
+            options = ai._gemini_http_options(genai_types)
+        try:
+            request = options.httpx_client.build_request(
+                "GET", "https://example.invalid", timeout=options.timeout / 1000
+            )
+            self.assertEqual(request.extensions["timeout"]["connect"], 2)
+            self.assertEqual(request.extensions["timeout"]["read"], 37)
+        finally:
+            options.httpx_client.close()
+
+    def test_provider_queue_timeout_is_separate_and_does_not_release_unowned_slot(self):
+        lock = threading.BoundedSemaphore(1)
+        self.assertTrue(lock.acquire(blocking=False))
+        with patch.dict("os.environ", {"GEMINI_PROVIDER_QUEUE_TIMEOUT_SECONDS": "0.05"}, clear=False):
+            started = time.perf_counter()
+            with self.assertRaises(ai.ProviderQueueTimeoutError):
+                ai._acquire_provider_lock(lock, "Gemini")
+            elapsed = time.perf_counter() - started
+        self.assertGreaterEqual(elapsed, 0.04)
+        self.assertEqual(ai._error_category(ai.ProviderQueueTimeoutError("queue full")), "queue_timeout")
+        lock.release()
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
+
+    def test_queue_timeout_falls_back_without_marking_provider_unavailable(self):
+        gemini_lock = threading.BoundedSemaphore(1)
+        gemini_lock.acquire()
+        called = []
+        providers = (
+            self.provider("Gemini", lambda *_: called.append("gemini") or "unexpected"),
+            self.provider("Groq", lambda *_: called.append("groq") or "fallback"),
+        )
+        env = {
+            "Gemini_KEY": "mock", "Groq_KEY": "mock",
+            "AI_PROVIDER_ORDER": "Gemini,Groq",
+            "GEMINI_PROVIDER_QUEUE_TIMEOUT_SECONDS": "0.05",
+            "AI_PROVIDER_MAX_ATTEMPTS": "1",
+        }
+        try:
+            with patch.object(ai, "_PROVIDERS", providers), patch.dict("os.environ", env, clear=False), \
+                 patch.dict(ai._PROVIDER_LOCKS, {"Gemini": gemini_lock}):
+                result = ai.generate_ai_response("synthetic", max_tokens=32)
+                self.assertEqual(result, ("fallback", None, "Groq"))
+            self.assertEqual(called, ["groq"])
+            self.assertNotIn("Gemini", ai.get_provider_availability())
+        finally:
+            gemini_lock.release()
+
+    def test_provider_semaphore_is_released_after_provider_exception(self):
+        lock = threading.BoundedSemaphore(1)
+        def failure(*_args):
+            raise ValueError("mock provider rejection")
+        providers = (self.provider("Gemini", failure),)
+        with patch.object(ai, "_PROVIDERS", providers), patch.dict(
+            "os.environ", {"Gemini_KEY": "mock", "AI_PROVIDER_MAX_ATTEMPTS": "1"}, clear=False
+        ), patch.dict(ai._PROVIDER_LOCKS, {"Gemini": lock}):
+            result = ai.generate_ai_response("synthetic", max_tokens=32)
+        self.assertIsNone(result[0])
+        self.assertTrue(lock.acquire(timeout=0.1))
+        lock.release()
+
+    def test_provider_attempt_retries_transient_504_with_configured_count(self):
+        calls = []
+        def transient_then_success(*_args):
+            calls.append(1)
+            if len(calls) == 1:
+                error = RuntimeError("upstream deadline")
+                error.status_code = 504
+                raise error
+            return "recovered"
+        result = self.run_with(
+            [self.provider("Gemini", transient_then_success)],
+            env={"GEMINI_MAX_ATTEMPTS": "2"},
+        )
+        self.assertEqual(result, ("recovered", None, "Gemini"))
+        self.assertEqual(len(calls), 2)
+
+    def test_connect_and_read_timeout_errors_keep_distinct_categories(self):
+        self.assertEqual(ai._error_category(ai.httpx.ConnectTimeout("connect")), "connection_timeout")
+        self.assertEqual(ai._error_category(ai.httpx.ReadTimeout("read")), "read_timeout")
+
+    def test_fallback_records_start_completion_and_final_provider(self):
+        gemini = self.provider("Gemini", lambda *_: (_ for _ in ()).throw(ValueError("rejected")))
+        groq = self.provider("Groq", lambda *_: "fallback")
+        entries = []
+        with patch.object(ai, "log_stage", side_effect=lambda stage, duration, **kwargs: entries.append((stage, kwargs))):
+            result = self.run_with([gemini, groq], env={"AI_PROVIDER_MAX_ATTEMPTS": "1"})
+        self.assertEqual(result, ("fallback", None, "Groq"))
+        success = next(kwargs for stage, kwargs in entries if stage == "provider_attempt" and kwargs.get("success", True))
+        self.assertTrue(success["fallback_started_at"])
+        self.assertTrue(success["fallback_completed_at"])
+        self.assertEqual(success["final_successful_provider"], "Groq")
+        self.assertGreaterEqual(success["fallback_duration_ms"], 0)
 
 
 if __name__ == "__main__":
