@@ -78,11 +78,16 @@ def clear_study_pack_caches() -> None:
         _IN_FLIGHT_JOBS.clear()
 
 
-def compute_study_pack_cache_key(lecture_text: str, difficulty: str) -> str:
-    """Compute a deterministic key from document content and generation configuration."""
+def compute_study_pack_cache_key(
+    lecture_text: str,
+    difficulty: str,
+    user_id: str = "",
+) -> str:
+    """Compute a user-scoped key from document content and generation configuration."""
     content_hash = hashlib.sha256((lecture_text or "").strip().encode("utf-8")).hexdigest()
     config_parts = "|".join(
         [
+            user_id or "anonymous",
             difficulty or "Beginner",
             os.getenv("AI_PROVIDER_ORDER", "Gemini,Groq,OpenRouter"),
             os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
@@ -195,10 +200,11 @@ def coordinate_study_pack(
     lecture_text: str,
     difficulty: str = "Beginner",
     stream_callback=None,
+    user_id: str = "",
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, str] | None]:
-    """Invoke the Supervisor LangGraph with caching, duplicate-job prevention, and partial recovery."""
+    """Invoke the Supervisor LangGraph with user-safe caching, deduplication, and partial recovery."""
     has_text = bool(lecture_text and lecture_text.strip())
-    cache_key = compute_study_pack_cache_key(lecture_text, difficulty) if has_text else None
+    cache_key = compute_study_pack_cache_key(lecture_text, difficulty, user_id=user_id) if has_text else None
     leader_event: threading.Event | None = None
 
     if cache_key and stream_callback is None:

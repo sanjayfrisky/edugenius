@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import time
@@ -22,6 +23,10 @@ _PROVIDER_USAGE = threading.local()
 
 class ProviderQueueTimeoutError(TimeoutError):
     """Raised when a provider's local concurrency queue stays full too long."""
+
+
+class ProviderCancelledError(RuntimeError):
+    """Raised when an AI request is cancelled before or during provider dispatch."""
 
 
 class _GeminiPhaseTimeoutClient(httpx.Client):
@@ -450,6 +455,99 @@ _PROVIDER_LATENCIES: dict[str, float] = {}
 _USAGE_LOCK = threading.Lock()
 _REQUEST_COUNTERS: dict[tuple[str, str], dict[str, int]] = {}
 _TPM_WINDOWS: dict[str, deque[tuple[float, int]]] = {}
+
+
+class UserRateLimitError(RuntimeError):
+    """Raised when a single user exceeds the configured per-minute request limit."""
+
+    def __init__(self, message: str, retry_after_seconds: int = 60):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
+class RateLimitBackendError(RuntimeError):
+    """Raised when the shared database limiter cannot safely decide a request."""
+
+
+_rate_limit_logger = logging.getLogger("edugenius.rate_limit")
+
+
+def _rate_limit_error_metadata(exc: Exception) -> tuple[str, str, str]:
+    """Extract only safe classification, database code, status, and class."""
+    code = "unknown"
+    status = "unknown"
+    category = "rpc_failure"
+    current: BaseException | None = exc
+    while current is not None:
+        candidate_code = getattr(current, "code", None)
+        candidate_status = getattr(current, "status_code", None) or getattr(current, "status", None)
+        if candidate_code:
+            code = str(candidate_code)[:40]
+        if candidate_status:
+            status = str(candidate_status)[:12]
+        current = current.__cause__
+    if isinstance(exc, TimeoutError):
+        category = "database_timeout"
+    elif code in {"42883", "PGRST202"}:
+        category = "rpc_missing"
+    elif code in {"42501", "PGRST301"}:
+        category = "rpc_permission_or_auth"
+    elif code in {"28000", "PGRST302"}:
+        category = "session_rejected"
+    return category, code, status
+
+
+def _log_rate_limit_failure(exc: Exception, category: str | None = None) -> None:
+    from backend.utils.performance import current_request_id
+
+    failure_category, code, status = _rate_limit_error_metadata(exc)
+    _rate_limit_logger.error(
+        "request_id=%s endpoint=%s rpc=%s failure_category=%s error_code=%s http_status=%s exception_class=%s",
+        current_request_id(), "ai_rate_limited_endpoint", "consume_ai_rate_limit",
+        category or failure_category, code, status, type(exc).__name__,
+    )
+
+
+def enforce_user_rate_limit(authenticated_user) -> None:
+    """Enforce the database-controlled rolling quota using the verified JWT."""
+    user_id = getattr(authenticated_user, "user_id", None)
+    token = getattr(authenticated_user, "access_token", None)
+    if not isinstance(user_id, str) or not user_id.strip() or not isinstance(token, str) or not token:
+        from backend.utils.performance import current_request_id
+
+        _rate_limit_logger.error(
+            "request_id=%s endpoint=%s rpc=%s failure_category=%s error_code=%s http_status=%s exception_class=%s",
+            current_request_id(), "ai_rate_limited_endpoint", "consume_ai_rate_limit",
+            "missing_verified_session", "none", "401", "RateLimitBackendError",
+        )
+        raise RateLimitBackendError("A verified user session is required for rate limiting.")
+    try:
+        from backend.db.client import get_user_supabase_client
+
+        response = get_user_supabase_client(authenticated_user).rpc(
+            "consume_ai_rate_limit"
+        ).execute()
+        data = response.data
+        result = data[0] if isinstance(data, list) and data else data
+        if not isinstance(result, dict) or not isinstance(result.get("allowed"), bool):
+            _log_rate_limit_failure(ValueError("malformed RPC result"), "malformed_rpc_response")
+            raise RateLimitBackendError("The rate-limit service returned an invalid response.")
+        if not result["allowed"]:
+            retry_after = max(1, int(result.get("retry_after_seconds", 1)))
+            raise UserRateLimitError(
+                f"Rate limit exceeded. Please wait {retry_after} seconds before sending another request.",
+                retry_after_seconds=retry_after,
+            )
+    except UserRateLimitError:
+        raise
+    except Exception as exc:
+        _log_rate_limit_failure(exc)
+        raise RateLimitBackendError("The shared rate-limit service is unavailable.") from exc
+
+
+def clear_user_rate_limits() -> None:
+    """Deprecated test compatibility helper; database state is intentionally not reset."""
+    return None
 _CLIENTS_LOCK = threading.Lock()
 _CLIENTS = deque(maxlen=64)
 
@@ -506,11 +604,20 @@ def _provider_http_timeout(provider_name: str) -> httpx.Timeout:
     return httpx.Timeout(**_provider_timeouts(provider_name))
 
 
-def _provider_queue_timeout_seconds(provider_name: str) -> float:
+def _provider_queue_timeout_seconds(provider_name: str, deadline_at: float | None = None) -> float:
     """Return a bounded provider-specific wait for local concurrency capacity."""
     prefix = re.sub(r"[^A-Za-z0-9]+", "_", provider_name).upper()
-    common = _timeout_setting("AI_PROVIDER_QUEUE_TIMEOUT_SECONDS", 5.0, 0.05, 60.0)
-    return _timeout_setting(f"{prefix}_PROVIDER_QUEUE_TIMEOUT_SECONDS", common, 0.05, 60.0)
+    default_wait = 20.0 if provider_name.casefold() == "groq" else 10.0
+    common = _timeout_setting("AI_PROVIDER_QUEUE_TIMEOUT_SECONDS", default_wait, 0.05, 60.0)
+    configured = _timeout_setting(f"{prefix}_PROVIDER_QUEUE_TIMEOUT_SECONDS", common, 0.05, 60.0)
+    if deadline_at is None:
+        return configured
+    remaining = deadline_at - time.monotonic()
+    return max(0.01, min(configured, remaining))
+
+
+def _request_deadline_seconds() -> float:
+    return _timeout_setting("AI_REQUEST_DEADLINE_SECONDS", 90.0, 5.0, 300.0)
 
 
 def _estimate_input_tokens(text: str) -> int:
@@ -693,6 +800,8 @@ def _max_rate_limit_cooldown_seconds():
 
 
 def _error_category(error):
+    if isinstance(error, ProviderCancelledError):
+        return "cancelled"
     if isinstance(error, ProviderQueueTimeoutError):
         return "queue_timeout"
     if isinstance(error, OpenRouterHTTPError):
@@ -928,10 +1037,18 @@ def clear_provider_metrics() -> None:
         _TPM_WINDOWS.clear()
 
 
-def _acquire_provider_lock(lock, provider_name: str):
+def _acquire_provider_lock(
+    lock,
+    provider_name: str,
+    deadline_at: float | None = None,
+    cancel_event: threading.Event | None = None,
+):
     """Acquire a provider slot with a bounded wait and return elapsed queue time."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise ProviderCancelledError(f"{provider_name} request was cancelled.")
     wait_started = time.perf_counter()
-    acquired = lock.acquire(timeout=_provider_queue_timeout_seconds(provider_name))
+    timeout = _provider_queue_timeout_seconds(provider_name, deadline_at=deadline_at)
+    acquired = lock.acquire(timeout=timeout)
     elapsed_ms = (time.perf_counter() - wait_started) * 1000
     if not acquired:
         error = ProviderQueueTimeoutError(
@@ -939,6 +1056,9 @@ def _acquire_provider_lock(lock, provider_name: str):
         )
         error.wait_ms = elapsed_ms
         raise error
+    if cancel_event is not None and cancel_event.is_set():
+        lock.release()
+        raise ProviderCancelledError(f"{provider_name} request was cancelled.")
     return elapsed_ms
 
 
@@ -966,6 +1086,8 @@ def _run_provider(
     agent_name,
     fallback_duration_ms=0.0,
     fallback_started_at=None,
+    deadline_at=None,
+    cancel_event=None,
 ):
     name = provider["name"]
     provider_sequence_started = time.perf_counter()
@@ -973,6 +1095,10 @@ def _run_provider(
     last_error = None
     retry_duration_ms = 0.0
     for attempt in range(attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            return None, ProviderCancelledError(f"{name} request was cancelled.")
+        if deadline_at is not None and time.monotonic() >= deadline_at:
+            return None, TimeoutError(f"{name} skipped because the overall request deadline elapsed.")
         started = time.perf_counter()
         category = "success"
         queue_wait_ms = 0.0
@@ -984,7 +1110,9 @@ def _run_provider(
             _reserve_provider_tokens(name, model, _estimate_input_tokens(prompt))
             _PROVIDER_USAGE.last = {}
             lock = _PROVIDER_LOCKS.setdefault(name, threading.BoundedSemaphore(_provider_concurrency_limit(name)))
-            queue_wait_ms = _acquire_provider_lock(lock, name)
+            queue_wait_ms = _acquire_provider_lock(
+                lock, name, deadline_at=deadline_at, cancel_event=cancel_event
+            )
             try:
                 attempt_started = time.perf_counter()
                 try:
@@ -1047,7 +1175,10 @@ def _run_provider(
             if category == "queue_timeout":
                 queue_wait_ms = getattr(error, "wait_ms", 0.0)
             attempt_total_ms = (time.perf_counter() - started) * 1000
-            if category != "queue_timeout":
+            if category in {"cancelled", "queue_timeout"}:
+                if category == "cancelled":
+                    return None, error
+            else:
                 _record_provider_result(name, False, category, error, attempt_ms or attempt_total_ms)
             _record_usage_metrics(
                 name, model, None, None,
@@ -1102,8 +1233,17 @@ def _run_provider(
             if not retryable or attempt + 1 >= attempts:
                 break
             sleep_seconds = min(0.25 * (2 ** attempt) + random.uniform(0, 0.2), _max_retry_delay_seconds())
+            if deadline_at is not None:
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 0.05:
+                    break
+                sleep_seconds = min(sleep_seconds, remaining * 0.5)
             retry_duration_ms += attempt_total_ms + (sleep_seconds * 1000)
-            time.sleep(sleep_seconds)
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=sleep_seconds):
+                    return None, ProviderCancelledError(f"{name} request was cancelled.")
+            else:
+                time.sleep(sleep_seconds)
     return None, last_error
 
 
@@ -1114,19 +1254,47 @@ def _max_retry_delay_seconds():
         return 2.0
 
 
-def generate_ai_response(prompt, max_tokens=2000, provider_order=None, agent_name="unknown"):
+def _earliest_reset_hint(provider_names: list[str]) -> str | None:
+    """Return the earliest known reset_at ISO timestamp across unavailable providers."""
+    with _CIRCUIT_LOCK:
+        resets = [
+            str(_PROVIDER_AVAILABILITY[name]["reset_at"])
+            for name in provider_names
+            if _PROVIDER_AVAILABILITY.get(name, {}).get("reset_at")
+        ]
+    return min(resets) if resets else None
+
+
+def generate_ai_response(
+    prompt,
+    max_tokens=2000,
+    provider_order=None,
+    agent_name="unknown",
+    deadline_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
+):
     """Generate a response with the first configured provider that succeeds.
 
     Returns (response_text, error_message, provider_name). The provider name is
     None when no provider succeeds.
     """
     failures = []
+    attempted_providers: list[str] = []
     configured_count = 0
     request_id = str(uuid.uuid4())
     fallback_started = None
     fallback_started_at = None
+    effective_deadline = (
+        time.monotonic() + (deadline_seconds if deadline_seconds is not None else _request_deadline_seconds())
+    )
 
     for provider in _ordered_providers(provider_order):
+        if cancel_event is not None and cancel_event.is_set():
+            return None, "Generation was stopped.", None
+        if time.monotonic() >= effective_deadline:
+            failures.append(f"{provider['name']}: skipped (request deadline elapsed)")
+            break
+
         api_key = os.getenv(provider["key_env"], "").strip()
         if not api_key:
             skipped_model = os.getenv(provider["model_env"], provider["default_model"]).strip() or provider["default_model"]
@@ -1134,6 +1302,7 @@ def generate_ai_response(prompt, max_tokens=2000, provider_order=None, agent_nam
             continue
 
         configured_count += 1
+        attempted_providers.append(provider["name"])
         model = os.getenv(provider["model_env"], provider["default_model"]).strip()
         if not model:
             model = provider["default_model"]
@@ -1154,10 +1323,13 @@ def generate_ai_response(prompt, max_tokens=2000, provider_order=None, agent_nam
         result, error = _run_provider(
             provider, prompt, max_tokens, api_key, model, request_id, len(failures), agent_name,
             fallback_duration_ms, fallback_started_at,
+            deadline_at=effective_deadline, cancel_event=cancel_event,
         )
         if error is None:
             return result, None, provider["name"]
         else:
+            if isinstance(error, ProviderCancelledError):
+                return None, "Generation was stopped.", None
             if fallback_started is None:
                 fallback_started = time.perf_counter()
                 fallback_started_at = datetime.now(timezone.utc).isoformat()
@@ -1184,16 +1356,25 @@ def generate_ai_response(prompt, max_tokens=2000, provider_order=None, agent_nam
             None,
         )
 
+    earliest_reset = _earliest_reset_hint(attempted_providers)
+    reset_line = f"\nEarliest provider reset: {earliest_reset}" if earliest_reset else ""
     details = "\n".join(f"- {failure}" for failure in failures)
     return (
         None,
         "All configured AI providers failed. Check the provider keys and "
-        "model settings, then try again.\n" + details,
+        f"model settings, then try again.{reset_line}\n" + details,
         None,
     )
 
 
-def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, agent_name="unknown"):
+def generate_ai_response_stream(
+    prompt,
+    max_tokens=2000,
+    provider_order=None,
+    agent_name="unknown",
+    deadline_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
+):
     """Yield provider, text delta, done, or safe error events for one answer.
 
     Provider fallback is allowed until the first text delta. Once text is sent,
@@ -1204,8 +1385,16 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
     request_id = str(uuid.uuid4())
     fallback_started = None
     fallback_started_at = None
+    effective_deadline = (
+        time.monotonic() + (deadline_seconds if deadline_seconds is not None else _request_deadline_seconds())
+    )
 
     for provider in _ordered_providers(provider_order):
+        if cancel_event is not None and cancel_event.is_set():
+            yield {"type": "error", "error": "Generation was stopped."}
+            return
+        if time.monotonic() >= effective_deadline:
+            break
         api_key = os.getenv(provider["key_env"], "").strip()
         if not api_key:
             skipped_model = os.getenv(provider["model_env"], provider["default_model"]).strip() or provider["default_model"]
@@ -1231,6 +1420,9 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
         fallback_duration_ms = (time.perf_counter() - fallback_started) * 1000 if fallback_started else 0.0
         attempt_limit = _attempt_count(provider["name"])
         for attempt in range(attempt_limit):
+            if cancel_event is not None and cancel_event.is_set():
+                yield {"type": "error", "error": "Generation was stopped."}
+                return
             has_output = False
             started = time.perf_counter()
             queue_wait_ms = 0.0
@@ -1247,7 +1439,9 @@ def generate_ai_response_stream(prompt, max_tokens=2000, provider_order=None, ag
                     provider["name"],
                     threading.BoundedSemaphore(_provider_concurrency_limit(provider["name"])),
                 )
-                queue_wait_ms = _acquire_provider_lock(lock, provider["name"])
+                queue_wait_ms = _acquire_provider_lock(
+                    lock, provider["name"], deadline_at=effective_deadline, cancel_event=cancel_event
+                )
                 provider_started = time.perf_counter()
                 try:
                     chunks = provider["stream"](prompt, stream_max_tokens, api_key, model)

@@ -12,7 +12,13 @@ import {
   Square,
   Upload,
 } from "lucide-react";
-import { AIStreamEvent, generateStudyPackApi, uploadPdfFile, waitForIngestionJob } from "@/lib/api";
+import {
+  AIStreamEvent,
+  formatSafeProviderError,
+  generateStudyPackApi,
+  uploadPdfFile,
+  waitForIngestionJob,
+} from "@/lib/api";
 import { AgentProviders, DifficultyLevel, StudyPack } from "@/types/study-pack";
 
 interface InputSectionProps {
@@ -107,6 +113,7 @@ export default function InputSection({
   };
 
   const handleGenerate = async () => {
+    if (isGenerating || generationControllerRef.current) return;
     if (!activeLectureText) {
       setErrorMessage(
         inputMode === "pdf"
@@ -154,7 +161,7 @@ export default function InputSection({
       );
     } catch (error) {
       if (controller.signal.aborted) setSuccessMessage("Generation stopped.");
-      else setErrorMessage(error instanceof Error ? error.message : "Failed to generate study pack.");
+      else setErrorMessage(formatSafeProviderError(error, "Failed to generate study pack."));
     } finally {
       if (generationControllerRef.current === controller) generationControllerRef.current = null;
       setIsGenerating(false);

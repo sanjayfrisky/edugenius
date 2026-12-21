@@ -14,6 +14,7 @@ import StudyMaterialsView from "@/components/StudyMaterialsView";
 import { TopNavSection } from "@/components/TopNav";
 import {
   checkBackendHealth,
+  formatSafeProviderError,
   generateStudyPackApi,
   getLatestIngestionJobForDocumentApi,
   retryIngestionJobApi,
@@ -106,6 +107,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const [ingestionRetryNotice, setIngestionRetryNotice] = useState<string | null>(null);
   const retryingIngestionRef = useRef(false);
   const [isGeneratingPack, setIsGeneratingPack] = useState(false);
+  const generatingPackRef = useRef(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [studyDocuments, setStudyDocuments] = useState<StudyDocumentOption[]>([]);
   const [studyDocumentsUserId, setStudyDocumentsUserId] = useState<string | null>(null);
@@ -693,7 +695,8 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   };
 
   const handleGenerateStudyPackFromContext = async () => {
-    if (!activeConversation?.contextText) return;
+    if (!activeConversation?.contextText || generatingPackRef.current) return;
+    generatingPackRef.current = true;
     setChatError(null);
     setIsGeneratingPack(true);
     try {
@@ -714,11 +717,10 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       );
     } catch (err) {
       setChatError(
-        err instanceof Error
-          ? err.message
-          : "Study pack generation failed."
+        formatSafeProviderError(err, "Study pack generation failed.")
       );
     } finally {
+      generatingPackRef.current = false;
       setIsGeneratingPack(false);
     }
   };

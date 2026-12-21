@@ -21,11 +21,19 @@ def _events(response):
 class StreamingWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser("user-1")
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser("user-1", access_token="verified-test-token")
         cls.client = TestClient(app)
+        cls.rate_limit_patches = [
+            patch("backend.routes.rag.enforce_user_rate_limit"),
+            patch("backend.routes.study_pack.enforce_user_rate_limit"),
+        ]
+        for rate_patch in cls.rate_limit_patches:
+            rate_patch.start()
 
     @classmethod
     def tearDownClass(cls):
+        for rate_patch in cls.rate_limit_patches:
+            rate_patch.stop()
         app.dependency_overrides.pop(get_current_user, None)
 
     def test_chat_endpoint_streams_deltas_and_completes(self):

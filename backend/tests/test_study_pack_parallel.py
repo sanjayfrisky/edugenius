@@ -245,6 +245,87 @@ class StudyPackParallelTests(unittest.TestCase):
         self.assertTrue(all(err is None and pack is not None for pack, err, _ in results))
         self.assertEqual(sum_gen.call_count, 1)
 
+    def test_study_pack_cache_is_user_scoped_and_invalidates_on_difficulty_change(self):
+        summary = {"sections": [{"heading": "Cells", "overview": "Cell basics", "subheadings": []}],
+                   "summary": ["Cells are basic units."], "glossary": [], "study_order": ["Cells"]}
+        mcqs = {"mcqs": [
+            {"question": f"Question {i}?", "options": {"A": "One", "B": "Two", "C": "Three", "D": "Four"},
+             "answer": "A", "explanation": "Supported by the source."}
+            for i in range(20)
+        ]}
+        short = {"short_questions": [{"question": f"Short {i}?", "answer": "Source-based answer."} for i in range(5)]}
+
+        with patch.dict(os.environ, {"STUDY_PACK_PARALLEL_AGENTS": "true"}):
+            compiled_graph = build_supervisor_graph()
+        with patch(
+            "backend.ai.agents.summary_agent.nodes.generate.generate_response", return_value=(json.dumps(summary), None, "Gemini")
+        ) as sum_gen, patch(
+            "backend.ai.agents.mcq_agent.nodes.generate.generate_response", return_value=(json.dumps(mcqs), None, "Gemini")
+        ), patch(
+            "backend.ai.agents.short_qa_agent.nodes.generate.generate_response", return_value=(json.dumps(short), None, "Gemini")
+        ), patch.object(supervisor, "supervisor_graph", compiled_graph):
+            # User A Beginner -> generates once
+            pack_a1, err_a1, _ = coordinate_study_pack("Shared lecture text.", difficulty="Beginner", user_id="user-a")
+            self.assertIsNone(err_a1)
+            self.assertEqual(sum_gen.call_count, 1)
+            # User A Beginner repeat -> cache hit
+            pack_a2, err_a2, _ = coordinate_study_pack("Shared lecture text.", difficulty="Beginner", user_id="user-a")
+            self.assertIsNone(err_a2)
+            self.assertEqual(sum_gen.call_count, 1)
+            self.assertEqual(pack_a1, pack_a2)
+            # User B Beginner -> cache miss (user-safe isolation)
+            _, err_b, _ = coordinate_study_pack("Shared lecture text.", difficulty="Beginner", user_id="user-b")
+            self.assertIsNone(err_b)
+            self.assertEqual(sum_gen.call_count, 2)
+            # User A Advanced -> cache miss (invalidated on difficulty change)
+            _, err_a_adv, _ = coordinate_study_pack("Shared lecture text.", difficulty="Advanced", user_id="user-a")
+            self.assertIsNone(err_a_adv)
+            self.assertEqual(sum_gen.call_count, 3)
+
+    def test_study_pack_endpoint_enforces_per_user_rate_limit(self):
+        from fastapi.testclient import TestClient
+        from backend.core.security import AuthenticatedUser, get_current_user
+        from backend.main import app
+        from modules import ai_generator as ai
+
+        ai.clear_user_rate_limits()
+        app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+            user_id="rate-limited-user", email="u@example.com", access_token="tok"
+        )
+        rate_calls = 0
+
+        def fake_rate_limit(_user):
+            nonlocal rate_calls
+            rate_calls += 1
+            if rate_calls > 1:
+                raise ai.UserRateLimitError("Rate limit exceeded.", retry_after_seconds=60)
+
+        try:
+            client = TestClient(app)
+            with patch("backend.routes.study_pack.enforce_user_rate_limit", side_effect=fake_rate_limit), patch(
+                "backend.routes.study_pack.coordinate_study_pack",
+                return_value=(
+                    {
+                        "summary": ["S"], "sections": [], "mcqs": [
+                            {"question": f"Q{i}?", "options": {"A": "1", "B": "2", "C": "3", "D": "4"}, "answer": "A", "explanation": "E"}
+                            for i in range(20)
+                        ],
+                        "short_questions": [{"question": f"SQ{i}?", "answer": "A"} for i in range(5)],
+                        "glossary": [], "study_order": ["Topic 1"],
+                    },
+                    None,
+                    {"summary_agent": "Gemini"},
+                ),
+            ):
+                first = client.post("/api/generate-study-pack", json={"lecture_text": "Notes", "difficulty": "Beginner"})
+                self.assertEqual(first.status_code, 200)
+                second = client.post("/api/generate-study-pack", json={"lecture_text": "Notes", "difficulty": "Beginner"})
+                self.assertEqual(second.status_code, 429)
+                self.assertIn("Retry-After", second.headers)
+        finally:
+            app.dependency_overrides.clear()
+            ai.clear_user_rate_limits()
+
 
 if __name__ == "__main__":
     unittest.main()

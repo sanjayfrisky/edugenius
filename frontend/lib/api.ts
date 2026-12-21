@@ -14,6 +14,31 @@ import {
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
 
+const SAFE_PROVIDER_UNAVAILABLE_MESSAGE =
+  "AI providers are temporarily unavailable. Your uploaded document is safe. Please try again when a provider becomes available.";
+
+export function formatSafeProviderError(
+  error: unknown,
+  fallbackMessage = "Request failed. Please try again."
+): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const lowered = raw.toLowerCase();
+  if (
+    lowered.includes("all configured ai providers failed") ||
+    lowered.includes("daily_quota") ||
+    lowered.includes("rate_limit") ||
+    lowered.includes("queue timed out") ||
+    lowered.includes("temporarily unavailable") ||
+    lowered.includes("provider_unavailable")
+  ) {
+    const resetMatch = raw.match(/Earliest provider reset:\s*([^\n]+)/i);
+    return resetMatch
+      ? `${SAFE_PROVIDER_UNAVAILABLE_MESSAGE} (Next reset: ${resetMatch[1].trim()})`
+      : SAFE_PROVIDER_UNAVAILABLE_MESSAGE;
+  }
+  return raw || fallbackMessage;
+}
+
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const supabase = createClient();
   const {

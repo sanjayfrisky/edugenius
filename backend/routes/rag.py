@@ -10,6 +10,7 @@ from backend.core.security import AuthenticatedUser, get_current_user
 from backend.models.rag import RAGRequest, RAGResponse
 from backend.utils.sse import encode_sse
 from backend.utils.performance import current_request_id, timed_stream
+from modules.ai_generator import RateLimitBackendError, UserRateLimitError, enforce_user_rate_limit
 
 router = APIRouter(prefix="/rag", tags=["RAG"])
 logger = logging.getLogger("edugenius.rag")
@@ -85,6 +86,16 @@ def ask_rag(
     """Answer using the user's indexed study chunks and return citations."""
     request_id = current_request_id()
     _log_rag_stage(request_id, "request_received")
+    try:
+        enforce_user_rate_limit(authenticated_user)
+    except UserRateLimitError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except RateLimitBackendError as exc:
+        raise HTTPException(status_code=503, detail="Rate limiting is temporarily unavailable.") from exc
     if payload.stream:
         return StreamingResponse(
             _stream_rag_answer(authenticated_user, payload, request_id),

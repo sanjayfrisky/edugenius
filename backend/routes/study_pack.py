@@ -1,5 +1,7 @@
 """Study pack generation endpoint."""
 
+from contextvars import copy_context
+import inspect
 from queue import Queue
 from threading import BoundedSemaphore, Event, Thread
 from contextvars import copy_context
@@ -15,12 +17,13 @@ from backend.models.study_pack import (
     StudyPack,
 )
 from backend.utils.sse import encode_sse
+from modules.ai_generator import RateLimitBackendError, UserRateLimitError, enforce_user_rate_limit
 
 router = APIRouter()
 _STUDY_PACK_STREAM_SLOTS = BoundedSemaphore(4)
 
 
-def _stream_study_pack(lecture_text: str, difficulty: str):
+def _stream_study_pack(lecture_text: str, difficulty: str, user_id: str = ""):
     if not _STUDY_PACK_STREAM_SLOTS.acquire(blocking=False):
         yield encode_sse({"type": "error", "error": "Study-pack streaming is busy. Please try again shortly."})
         return
@@ -38,10 +41,13 @@ def _stream_study_pack(lecture_text: str, difficulty: str):
 
     def run_generation() -> None:
         try:
+            kwargs = {"stream_callback": publish}
+            if "user_id" in inspect.signature(coordinate_study_pack).parameters:
+                kwargs["user_id"] = user_id
             study_pack, error, agent_providers = coordinate_study_pack(
                 lecture_text,
                 difficulty,
-                stream_callback=publish,
+                **kwargs,
             )
             if error or not study_pack:
                 events.put({"type": "error", "error": error or "Study pack generation failed."})
@@ -90,16 +96,31 @@ def create_study_pack(
             detail="Please provide lecture or syllabus content.",
         )
 
+    try:
+        enforce_user_rate_limit(_user)
+    except UserRateLimitError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except RateLimitBackendError as exc:
+        raise HTTPException(status_code=503, detail="Rate limiting is temporarily unavailable.") from exc
+
     if payload.stream:
         return StreamingResponse(
-            _stream_study_pack(payload.lecture_text, payload.difficulty),
+            _stream_study_pack(payload.lecture_text, payload.difficulty, user_id=_user.user_id),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
+    call_kwargs = {}
+    if "user_id" in inspect.signature(coordinate_study_pack).parameters:
+        call_kwargs["user_id"] = _user.user_id
     study_pack, error, agent_providers = coordinate_study_pack(
         payload.lecture_text,
         payload.difficulty,
+        **call_kwargs,
     )
     if error or not study_pack:
         raise HTTPException(

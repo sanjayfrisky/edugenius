@@ -776,6 +776,56 @@ class ProviderReliabilityTests(unittest.TestCase):
         self.assertEqual(success["final_successful_provider"], "Groq")
         self.assertGreaterEqual(success["fallback_duration_ms"], 0)
 
+    def test_groq_queue_timeout_defaults_to_20s_and_caps_at_deadline(self):
+        with patch.dict("os.environ", {}, clear=False):
+            self.assertEqual(ai._provider_queue_timeout_seconds("Groq"), 20.0)
+            capped = ai._provider_queue_timeout_seconds("Groq", deadline_at=time.monotonic() + 0.5)
+            self.assertLessEqual(capped, 0.55)
+            self.assertGreater(capped, 0.0)
+
+    def test_request_cancellation_stops_without_calling_provider(self):
+        calls = []
+        cancel = threading.Event()
+        cancel.set()
+        gemini = self.provider("Gemini", lambda *_: calls.append(1) or "ok")
+        with patch.object(ai, "_PROVIDERS", (gemini,)), patch.dict(
+            "os.environ", {"Gemini_KEY": "mock", "AI_PROVIDER_ORDER": "Gemini"}
+        ):
+            answer, error, provider = ai.generate_ai_response("hello", cancel_event=cancel)
+        self.assertIsNone(answer)
+        self.assertIsNone(provider)
+        self.assertEqual(error, "Generation was stopped.")
+        self.assertEqual(calls, [])
+
+    def test_all_unavailable_includes_earliest_reset_hint(self):
+        def rate_limited(*_):
+            err = RuntimeError("rate limit exceeded")
+            err.status_code = 429
+            err.response = type("Response", (), {"headers": {"Retry-After": "12s"}})()
+            raise err
+        providers = [self.provider("Gemini", rate_limited), self.provider("Groq", rate_limited)]
+        answer, error, provider = self.run_with(providers)
+        self.assertIsNone(answer)
+        self.assertIsNone(provider)
+        self.assertIn("Earliest provider reset:", error)
+
+    def test_per_user_rate_limit_blocks_excessive_requests(self):
+        from backend.core.security import AuthenticatedUser
+        user = AuthenticatedUser("user-a", access_token="verified-test-token")
+        with patch.dict("os.environ", {"AI_USER_RATE_LIMIT_PER_MINUTE": "2"}), patch(
+            "backend.db.client.get_user_supabase_client"
+        ) as client_factory:
+            rpc = client_factory.return_value.rpc.return_value.execute
+            rpc.side_effect = [
+                type("Response", (), {"data": [{"allowed": True, "retry_after_seconds": 0}]})(),
+                type("Response", (), {"data": [{"allowed": False, "retry_after_seconds": 17}]})(),
+            ]
+            ai.enforce_user_rate_limit(user)
+            with self.assertRaises(ai.UserRateLimitError) as ctx:
+                ai.enforce_user_rate_limit(user)
+            self.assertEqual(ctx.exception.retry_after_seconds, 17)
+            self.assertEqual(client_factory.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
