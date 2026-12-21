@@ -2,19 +2,17 @@
 
 import {
   ArrowRight,
-  Award,
   BarChart3,
   BookOpen,
   ClipboardCheck,
   FileText,
-  Flame,
   MessageSquare,
   Sparkles,
   TrendingDown,
   TrendingUp,
   Upload,
 } from "lucide-react";
-import DashboardCard from "@/components/DashboardCard";
+import OverviewStats from "@/components/OverviewStats";
 import { EmptyState } from "@/components/LoadingIndicator";
 import {
   Conversation,
@@ -154,55 +152,13 @@ export default function DashboardOverview({
 
   return (
     <div className="space-y-6">
-      {/* Real-Data Statistics */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <DashboardCard
-          title="Study Streak"
-          value={`${studyStreak} ${studyStreak === 1 ? "day" : "days"}`}
-          subtitle={
-            studyStreak > 0
-              ? "Active days from your real history"
-              : "Ask a question or take a quiz to start"
-          }
-          icon={Flame}
-          accent="lavender"
-        />
-        <DashboardCard
-          title="Quizzes Taken"
-          value={quizzesTaken}
-          subtitle={
-            questionsPracticed > 0
-              ? `${questionsPracticed} total questions practiced`
-              : "No quizzes submitted yet"
-          }
-          icon={ClipboardCheck}
-          accent="green"
-        />
-        <DashboardCard
-          title="Average Quiz Score"
-          value={averageScore !== null ? `${averageScore}%` : "—"}
-          subtitle={
-            quizzesTaken > 0
-              ? `Across ${quizzesTaken} submitted ${
-                  quizzesTaken === 1 ? "quiz" : "quizzes"
-                }`
-              : "Submit a quiz to see your average"
-          }
-          icon={Award}
-          accent="lavender"
-        />
-        <DashboardCard
-          title="Documents Indexed"
-          value={totalMaterialsCount}
-          subtitle={
-            totalMaterialsCount === 1
-              ? "1 study document in Supabase"
-              : `${totalMaterialsCount} study documents in Supabase`
-          }
-          icon={FileText}
-          accent="neutral"
-        />
-      </div>
+      <OverviewStats
+        studyStreak={studyStreak}
+        quizzesTaken={quizzesTaken}
+        questionsPracticed={questionsPracticed}
+        averageScore={averageScore}
+        totalMaterialsCount={totalMaterialsCount}
+      />
 
       {/* Quiz Performance Chart & Strong/Weak Topics */}
       <div className="grid gap-6 lg:grid-cols-3">

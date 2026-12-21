@@ -195,6 +195,57 @@ def download_pdf_from_storage(
     return bytes(data)
 
 
+def _get_document_and_job(
+    authenticated_user: Any, document_id: str, existing_job_id: str | None
+) -> tuple[dict[str, Any], str]:
+    """Resolve an owned study document and create or reuse its ingestion job."""
+    doc_row = fetch_study_document(authenticated_user, document_id)
+    if not doc_row:
+        raise DocumentIngestionError("Study document not found or access denied.", status_code=404)
+    if existing_job_id is not None:
+        return doc_row, existing_job_id
+    job_row = create_ingestion_job(
+        authenticated_user,
+        document_id=document_id,
+        status_value="processing",
+        started_at=datetime.now(timezone.utc).isoformat(),
+    )
+    return doc_row, str(job_row["id"])
+
+
+def _ingest_document_content(
+    authenticated_user: Any, document_id: str, job_id: str,
+    doc_row: dict[str, Any], file_bytes: bytes | None, span: Any,
+) -> IngestionResult:
+    """Download, validate, extract, and describe a document's searchable text."""
+    if file_bytes is not None:
+        raw_bytes = file_bytes
+    else:
+        with ingestion_stage(authenticated_user, job_id, document_id, "storage_retrieval"):
+            raw_bytes = download_pdf_from_storage(authenticated_user, doc_row["file_path"])
+    with ingestion_stage(authenticated_user, job_id, document_id, "pdf_validation"):
+        with measure_stage("pdf_validation", metrics={"pdf_bytes": len(raw_bytes)}):
+            validate_pdf_file(raw_bytes, filename=doc_row.get("file_name"), content_type="application/pdf")
+    pages = extract_pdf_pages(raw_bytes, authenticated_user, job_id, document_id)
+    total_chars = sum(page.char_count for page in pages)
+    ingested = IngestedDocument(
+        document_id=str(doc_row["id"]), user_id=str(doc_row["user_id"]),
+        title=str(doc_row.get("title") or doc_row.get("file_name") or "Untitled"),
+        file_name=str(doc_row.get("file_name") or "document.pdf"),
+        file_path=str(doc_row.get("file_path") or ""), total_pages=len(pages),
+        total_characters=total_chars, pages=pages,
+    )
+    logger.info(
+        "Document %s ingested (job=%s, pages=%d, chars=%d).",
+        document_id, job_id, ingested.total_pages, ingested.total_characters,
+    )
+    span.set_outputs({
+        "job_id": job_id, "total_pages": ingested.total_pages,
+        "total_characters": ingested.total_characters,
+    })
+    return IngestionResult(job_id=job_id, status="processing", document=ingested)
+
+
 def ingest_document(
     authenticated_user: Any,
     document_id: str,
@@ -202,24 +253,7 @@ def ingest_document(
     existing_job_id: str | None = None,
 ) -> IngestionResult:
     """Ingest a study_documents record: create job, download PDF, extract & clean pages."""
-    doc_row = fetch_study_document(authenticated_user, document_id)
-    if not doc_row:
-        raise DocumentIngestionError(
-            "Study document not found or access denied.",
-            status_code=404,
-        )
-
-    if existing_job_id is None:
-        started_at = datetime.now(timezone.utc).isoformat()
-        job_row = create_ingestion_job(
-            authenticated_user,
-            document_id=document_id,
-            status_value="processing",
-            started_at=started_at,
-        )
-        job_id = str(job_row["id"])
-    else:
-        job_id = existing_job_id
+    doc_row, job_id = _get_document_and_job(authenticated_user, document_id, existing_job_id)
 
     with trace_operation(
         "rag_document_ingestion",
@@ -227,51 +261,8 @@ def ingest_document(
         inputs={"document_id": document_id, "has_inline_bytes": file_bytes is not None},
     ) as span:
         try:
-            if file_bytes is not None:
-                raw_bytes = file_bytes
-            else:
-                with ingestion_stage(authenticated_user, job_id, document_id, "storage_retrieval"):
-                    raw_bytes = download_pdf_from_storage(authenticated_user, doc_row["file_path"])
-            with ingestion_stage(authenticated_user, job_id, document_id, "pdf_validation"):
-                with measure_stage("pdf_validation", metrics={"pdf_bytes": len(raw_bytes)}):
-                    validate_pdf_file(
-                        raw_bytes,
-                        filename=doc_row.get("file_name"),
-                        content_type="application/pdf",
-                    )
-            pages = extract_pdf_pages(raw_bytes, authenticated_user, job_id, document_id)
-            total_chars = sum(page.char_count for page in pages)
-
-            ingested = IngestedDocument(
-                document_id=str(doc_row["id"]),
-                user_id=str(doc_row["user_id"]),
-                title=str(doc_row.get("title") or doc_row.get("file_name") or "Untitled"),
-                file_name=str(doc_row.get("file_name") or "document.pdf"),
-                file_path=str(doc_row.get("file_path") or ""),
-                total_pages=len(pages),
-                total_characters=total_chars,
-                pages=pages,
-            )
-
-            logger.info(
-                "Document %s ingested (job=%s, pages=%d, chars=%d).",
-                document_id,
-                job_id,
-                ingested.total_pages,
-                ingested.total_characters,
-            )
-            span.set_outputs(
-                {
-                    "job_id": job_id,
-                    "total_pages": ingested.total_pages,
-                    "total_characters": ingested.total_characters,
-                }
-            )
-
-            return IngestionResult(
-                job_id=job_id,
-                status="processing",
-                document=ingested,
+            return _ingest_document_content(
+                authenticated_user, document_id, job_id, doc_row, file_bytes, span,
             )
         except Exception as exc:
             update_ingestion_job(

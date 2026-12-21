@@ -1,13 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
-  Bell,
   CheckCircle2,
   Download,
   Loader2,
   LogOut,
-  Palette,
   Plug,
   RefreshCw,
   Server,
@@ -17,8 +15,8 @@ import {
   User,
   WifiOff,
 } from "lucide-react";
-import ThemeToggle from "@/components/ThemeToggle";
-import { ThemeIntensity, useTheme } from "@/components/ThemeProvider";
+import ThemePreferences from "@/components/ThemePreferences";
+import NotificationPreferences from "@/components/NotificationPreferences";
 import { useToast } from "@/components/ToastProvider";
 import { createClient } from "@/lib/supabase/client";
 import { Conversation, HealthResponse } from "@/types/study-pack";
@@ -39,8 +37,6 @@ interface SettingsViewProps {
   isLoggingOut?: boolean;
 }
 
-const NOTIF_STORAGE_KEY = "edugenius_notifications_v1";
-
 export default function SettingsView({
   health,
   backendOnline,
@@ -55,52 +51,11 @@ export default function SettingsView({
   const apiUrl =
     process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
-  const { intensity, setIntensity } = useTheme();
   const { showToast } = useToast();
   const [displayName, setDisplayName] = useState(user?.fullName ?? "");
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileStatus, setProfileStatus] = useState<string | null>(null);
-  const [studyReminders, setStudyReminders] = useState(true);
-  const [productUpdates, setProductUpdates] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    Promise.resolve().then(() => {
-      if (!active) return;
-      try {
-        const raw = localStorage.getItem(NOTIF_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (typeof parsed.studyReminders === "boolean") {
-            setStudyReminders(parsed.studyReminders);
-          }
-          if (typeof parsed.productUpdates === "boolean") {
-            setProductUpdates(parsed.productUpdates);
-          }
-        }
-      } catch {
-        // Ignore storage errors
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const persistNotifs = (nextReminders: boolean, nextUpdates: boolean) => {
-    try {
-      localStorage.setItem(
-        NOTIF_STORAGE_KEY,
-        JSON.stringify({
-          studyReminders: nextReminders,
-          productUpdates: nextUpdates,
-        })
-      );
-    } catch {
-      // Ignore storage errors
-    }
-  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -209,57 +164,7 @@ export default function SettingsView({
         </section>
       )}
 
-      {/* Appearance & Theme Intensity */}
-      <section className="saas-card space-y-5 p-6">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent-tint text-highlight">
-              <Palette className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-lg font-semibold text-ink">
-                Appearance &amp; Theme
-              </h2>
-              <p className="text-sm text-muted">
-                Choose Light, Dark, or follow your system preference.
-              </p>
-            </div>
-          </div>
-
-          <ThemeToggle variant="segmented" />
-        </div>
-
-        <div className="flex flex-col gap-3 border-t border-line pt-4 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <p className="text-sm font-medium text-ink">Theme Intensity</p>
-            <p className="text-xs text-muted">
-              Adjust ambient aubergine glow and perspective grid contrast.
-            </p>
-          </div>
-          <div
-            role="radiogroup"
-            aria-label="Theme intensity"
-            className="inline-flex gap-1 rounded-xl border border-line bg-secondary p-1"
-          >
-            {(["subtle", "balanced", "vivid"] as ThemeIntensity[]).map((lvl) => (
-              <button
-                key={lvl}
-                type="button"
-                role="radio"
-                aria-checked={intensity === lvl}
-                onClick={() => setIntensity(lvl)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold capitalize transition ${
-                  intensity === lvl
-                    ? "bg-card text-ink shadow-xs"
-                    : "text-muted hover:text-ink"
-                }`}
-              >
-                {lvl}
-              </button>
-            ))}
-          </div>
-        </div>
-      </section>
+      <ThemePreferences />
 
       {/* Export Chat & Local Data Management */}
       <section className="saas-card p-6">
@@ -333,63 +238,7 @@ export default function SettingsView({
 
       {/* Notification Preferences & Connected Integrations */}
       <div className="grid gap-6 lg:grid-cols-2">
-        <section className="saas-card p-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-secondary text-accent-ink">
-              <Bell className="h-5 w-5" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold text-ink">
-                Notification Preferences
-              </h2>
-              <p className="text-xs text-muted">
-                Saved locally for your study workspace.
-              </p>
-            </div>
-          </div>
-
-          <div className="mt-4 space-y-3">
-            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-main p-3">
-              <div>
-                <p className="text-sm font-medium text-ink">
-                  Study Guide Completion Alerts
-                </p>
-                <p className="text-xs text-muted">
-                  Show status updates when long PDFs finish processing.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={studyReminders}
-                onChange={(e) => {
-                  setStudyReminders(e.target.checked);
-                  persistNotifs(e.target.checked, productUpdates);
-                }}
-                className="h-4 w-4 rounded border-line-strong accent-[var(--accent-primary)]"
-              />
-            </label>
-
-            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-main p-3">
-              <div>
-                <p className="text-sm font-medium text-ink">
-                  Quiz &amp; Revision Tips
-                </p>
-                <p className="text-xs text-muted">
-                  Display helpful study order reminders after quizzes.
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={productUpdates}
-                onChange={(e) => {
-                  setProductUpdates(e.target.checked);
-                  persistNotifs(studyReminders, e.target.checked);
-                }}
-                className="h-4 w-4 rounded border-line-strong accent-[var(--accent-primary)]"
-              />
-            </label>
-          </div>
-        </section>
+        <NotificationPreferences />
 
         <section className="saas-card flex flex-col justify-between p-6">
           <div>

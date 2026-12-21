@@ -8,7 +8,9 @@ import types
 import unittest
 from unittest.mock import patch
 
-from modules import ai_generator as ai
+from modules.ai_generator import generator as ai
+from modules.ai_generator import providers as provider_impl
+from modules.ai_generator.rate_limiter import UserRateLimitError, enforce_user_rate_limit
 from starlette.concurrency import run_in_threadpool
 
 
@@ -43,6 +45,45 @@ class ProviderReliabilityTests(unittest.TestCase):
         for name in ("Gemini", "Groq"):
             result = self.run_with([self.provider(name, lambda *_: "mocked answer")])
             self.assertEqual(result, ("mocked answer", None, name))
+
+    def test_groq_stream_success_emits_provider_delta_and_done(self):
+        groq = self.provider("Groq", lambda *_: None)
+
+        def stream(*_args):
+            provider_impl._capture_finish_reason("stop")
+            yield "Grounded answer."
+
+        groq["stream"] = stream
+        with patch.object(ai, "_PROVIDERS", (groq,)), \
+             patch.object(ai, "_attempt_count", return_value=1), \
+             patch.dict("os.environ", {"AI_PROVIDER_ORDER": "Groq", "GROQ_KEY": "mock-key"}, clear=False):
+            events = list(ai.generate_ai_response_stream("question", max_tokens=1500))
+
+        self.assertEqual(events, [
+            {"type": "provider", "provider": "Groq"},
+            {"type": "delta", "content": "Grounded answer."},
+            {"type": "done"},
+        ])
+
+    def test_stream_provider_failure_before_output_returns_safe_error(self):
+        groq = self.provider("Groq", lambda *_: None)
+
+        def unavailable(*_args):
+            error = RuntimeError("upstream unavailable")
+            error.status_code = 503
+            raise error
+            yield "unreachable"
+
+        groq["stream"] = unavailable
+        with patch.object(ai, "_PROVIDERS", (groq,)), \
+             patch.object(ai, "_attempt_count", return_value=1), \
+             patch.dict("os.environ", {"AI_PROVIDER_ORDER": "Groq", "GROQ_KEY": "mock-key"}, clear=False):
+            events = list(ai.generate_ai_response_stream("question", max_tokens=1500))
+
+        self.assertEqual(events[-1], {
+            "type": "error",
+            "error": "All configured AI providers failed before response streaming began.",
+        })
 
     def test_429_falls_back_without_retrying_primary(self):
         calls = []
@@ -325,10 +366,10 @@ class ProviderReliabilityTests(unittest.TestCase):
                 self.closed = True
         groq_module = types.ModuleType("groq")
         groq_module.Groq = FakeGroq
-        ai._groq_client.cache_clear()
+        provider_impl._groq_client.cache_clear()
         with patch.dict(sys.modules, {"groq": groq_module}):
-            first = ai._groq_client("mock-key")
-            second = ai._groq_client("mock-key")
+            first = provider_impl._groq_client("mock-key")
+            second = provider_impl._groq_client("mock-key")
             self.assertIs(first, second)
             self.assertEqual(len(created), 1)
             ai.close_provider_clients()
@@ -374,7 +415,7 @@ class ProviderReliabilityTests(unittest.TestCase):
                 )
                 return types.SimpleNamespace(choices=[choice], usage=None)
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=Completions()))
-        with patch.object(ai, "_groq_client", return_value=client):
+        with patch.object(provider_impl, "_groq_client", return_value=client):
             with self.assertRaises(ai.ProviderOutputTruncatedError):
                 ai._generate_with_groq("prompt", 1234, "mock-key", "mock-model")
         self.assertEqual(received["max_completion_tokens"], 1234)
@@ -393,7 +434,7 @@ class ProviderReliabilityTests(unittest.TestCase):
                 )
                 return types.SimpleNamespace(choices=[choice], usage=None)
         client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=Completions()))
-        with patch.object(ai, "_groq_client", return_value=client):
+        with patch.object(provider_impl, "_groq_client", return_value=client):
             result = ai._generate_with_groq("prompt", 321, "mock-key", "mock-model")
         self.assertEqual(result, "complete")
         self.assertEqual(received[1]["max_tokens"], 321)
@@ -528,7 +569,7 @@ class ProviderReliabilityTests(unittest.TestCase):
             return FakeResponse(200, {"choices": [{"message": {"content": "or answer"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
 
         fake_client = types.SimpleNamespace(post=post, close=lambda: None)
-        with patch.object(ai, "_openrouter_client", return_value=fake_client), patch.dict(
+        with patch.object(provider_impl, "_openrouter_client", return_value=fake_client), patch.dict(
             "os.environ", {
                 "OPENROUTER_API_KEY": "mock",
                 "OPENROUTER_MODEL": "nvidia/nemotron-3-super-120b-a12b:free",
@@ -583,7 +624,7 @@ class ProviderReliabilityTests(unittest.TestCase):
             def json(self):
                 return {"error": {"code": "rate_limit", "message": "requests per minute limit"}}
         client = types.SimpleNamespace(post=lambda *_args, **_kwargs: Response())
-        with patch.object(ai, "_openrouter_client", return_value=client):
+        with patch.object(provider_impl, "_openrouter_client", return_value=client):
             with self.assertRaises(ai.OpenRouterHTTPError) as caught:
                 ai._generate_with_openrouter("sensitive prompt", 20, "mock-key", "nvidia/nemotron-3-super-120b-a12b:free")
         self.assertEqual(caught.exception.status_code, 429)
@@ -624,7 +665,7 @@ class ProviderReliabilityTests(unittest.TestCase):
                 return FakeResponse()
 
         provider = next(item for item in ai._PROVIDERS if item["name"] == "OpenRouter")
-        with patch.object(ai, "_openrouter_client", return_value=FakeClient()), patch.dict(
+        with patch.object(provider_impl, "_openrouter_client", return_value=FakeClient()), patch.dict(
             "os.environ",
             {
                 provider["key_env"]: "mock-key",
@@ -820,9 +861,9 @@ class ProviderReliabilityTests(unittest.TestCase):
                 type("Response", (), {"data": [{"allowed": True, "retry_after_seconds": 0}]})(),
                 type("Response", (), {"data": [{"allowed": False, "retry_after_seconds": 17}]})(),
             ]
-            ai.enforce_user_rate_limit(user)
-            with self.assertRaises(ai.UserRateLimitError) as ctx:
-                ai.enforce_user_rate_limit(user)
+            enforce_user_rate_limit(user)
+            with self.assertRaises(UserRateLimitError) as ctx:
+                enforce_user_rate_limit(user)
             self.assertEqual(ctx.exception.retry_after_seconds, 17)
             self.assertEqual(client_factory.call_count, 2)
 

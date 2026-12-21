@@ -1,17 +1,10 @@
 "use client";
 
 import { useRef } from "react";
-import {
-  AlertCircle,
-  CheckCircle2,
-  FileText,
-  Loader2,
-  RefreshCw,
-  Sparkles,
-  X,
-} from "lucide-react";
+import { FileText, Loader2, Sparkles, X } from "lucide-react";
 import ChatInput from "@/components/ChatInput";
 import ChatWindow from "@/components/ChatWindow";
+import IndexingStatusBadge from "@/components/IndexingStatusBadge";
 import {
   Conversation,
   DifficultyLevel,
@@ -81,92 +74,6 @@ export default function ChatView({
     return counts;
   }, {});
 
-  const renderIndexingBadge = () => {
-    if (isLoadingIngestionJob) {
-      return (
-        <span
-          role="status"
-          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-secondary px-2.5 py-1 text-xs font-medium text-muted"
-        >
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          Checking index...
-        </span>
-      );
-    }
-
-    if (ingestionStatus === "completed") {
-      const processed = ingestionJobDetails?.processed_chunks ?? 0;
-      const total = ingestionJobDetails?.total_chunks ?? processed;
-      return (
-        <span
-          role="status"
-          className="inline-flex items-center gap-1.5 rounded-full border border-highlight/30 bg-accent-tint px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-ink"
-        >
-          <CheckCircle2 className="h-3.5 w-3.5 text-highlight" />
-          INDEXED · {processed}/{total} CHUNKS
-        </span>
-      );
-    }
-
-    if (ingestionStatus === "processing" || ingestionStatus === "pending") {
-      const processed = ingestionJobDetails?.processed_chunks ?? 0;
-      const total = ingestionJobDetails?.total_chunks ?? 0;
-      return (
-        <span
-          role="status"
-          className="inline-flex items-center gap-1.5 rounded-full border border-line bg-secondary px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-ink"
-        >
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-highlight" />
-          {total > 0
-            ? `INDEXING · ${processed}/${total} CHUNKS`
-            : `INDEXING (${ingestionStatus.toUpperCase()})`}
-        </span>
-      );
-    }
-
-    if (ingestionStatus === "failed") {
-      return (
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            role="status"
-            className="inline-flex items-center gap-1.5 rounded-full bg-error-soft px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-error-ink"
-          >
-            <AlertCircle className="h-3.5 w-3.5" />
-            INDEXING FAILED
-          </span>
-          {ingestionJobId && (
-            <button
-              type="button"
-              onClick={onRetryIngestion}
-              disabled={isRetryingIngestion}
-              className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-xs font-semibold text-ink transition duration-150 hover:border-accent hover:text-accent-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-wait disabled:opacity-60"
-            >
-              {isRetryingIngestion ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              {isRetryingIngestion ? "Retrying..." : "Retry"}
-            </button>
-          )}
-        </div>
-      );
-    }
-
-    if (selectedDocumentId && !ingestionRetryError) {
-      return (
-        <span
-          role="status"
-          className="inline-flex items-center rounded-full border border-line bg-secondary px-2.5 py-1 text-xs text-muted"
-        >
-          Not indexed yet
-        </span>
-      );
-    }
-
-    return null;
-  };
-
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-main">
       {/* Single Slim Document & Indexing Toolbar */}
@@ -202,7 +109,16 @@ export default function ChatView({
               ))}
             </select>
 
-            {renderIndexingBadge()}
+            <IndexingStatusBadge
+              isLoading={isLoadingIngestionJob}
+              status={ingestionStatus}
+              details={ingestionJobDetails}
+              documentId={selectedDocumentId}
+              jobId={ingestionJobId}
+              retrying={isRetryingIngestion}
+              retryError={ingestionRetryError}
+              onRetry={onRetryIngestion}
+            />
           </div>
 
           {conversation?.contextText && (

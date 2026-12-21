@@ -11,6 +11,57 @@ from backend.utils.performance import measure_stage
 MAX_REPAIR_RESPONSE_CHARS = 16000
 
 
+def _validate_summary_section(section: Any) -> dict[str, Any]:
+    """Normalize a summary section while enforcing its nested structure."""
+    if not isinstance(section, dict):
+        raise ValueError("Each section must be an object.")
+    heading, overview = section.get("heading"), section.get("overview")
+    raw_subheadings = section.get("subheadings")
+    if not isinstance(heading, str) or not isinstance(overview, str):
+        raise ValueError("Section heading and overview must be strings.")
+    if not isinstance(raw_subheadings, list):
+        raise ValueError(f"Section '{heading}' has invalid subheadings.")
+    heading, overview = heading.strip(), overview.strip()
+    if not heading:
+        raise ValueError("A section is missing its heading.")
+    if not overview:
+        raise ValueError(f"Section '{heading}' is missing its overview.")
+    subheadings = []
+    for sub in raw_subheadings:
+        if not isinstance(sub, dict):
+            raise ValueError("Each subheading must be an object.")
+        title, raw_points = sub.get("title"), sub.get("points")
+        if not isinstance(title, str):
+            raise ValueError("Subheading title must be a string.")
+        title = title.strip()
+        if not isinstance(raw_points, list):
+            raise ValueError("Subheading points must be a list.")
+        if not title or not raw_points or any(not isinstance(point, str) or not point.strip() for point in raw_points):
+            raise ValueError("Subheading title and points must be non-empty strings.")
+        subheadings.append({"title": title, "points": [point.strip() for point in raw_points]})
+    return {"heading": heading, "overview": overview, "subheadings": subheadings}
+
+
+def _validate_glossary(items: list[Any]) -> list[dict[str, str]]:
+    """Normalize glossary entries and reject incomplete definitions."""
+    glossary = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Each glossary entry must be an object.")
+        term, definition = item.get("term"), item.get("definition")
+        if not isinstance(term, str) or not isinstance(definition, str) or not term.strip() or not definition.strip():
+            raise ValueError("Glossary terms and definitions must be non-empty strings.")
+        glossary.append({"term": term.strip(), "definition": definition.strip()})
+    return glossary
+
+
+def _validate_text_items(items: list[Any], label: str) -> list[str]:
+    """Normalize a list of non-empty strings using the existing error wording."""
+    if any(not isinstance(item, str) or not item.strip() for item in items):
+        raise ValueError(f"{label} must be non-empty strings.")
+    return [item.strip() for item in items]
+
+
 def _validate_summary_payload(payload: dict[str, Any]) -> dict[str, Any]:
     required_keys = ("sections", "summary", "glossary", "study_order")
     for key in required_keys:
@@ -24,62 +75,10 @@ def _validate_summary_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if not payload["study_order"]:
         raise ValueError("Summary Agent returned no study order.")
 
-    normalized_sections: list[dict[str, Any]] = []
-
-    for section in payload["sections"]:
-        if not isinstance(section, dict):
-            raise ValueError("Each section must be an object.")
-        heading = section.get("heading")
-        overview = section.get("overview")
-        raw_subheadings = section.get("subheadings")
-        if not isinstance(heading, str) or not isinstance(overview, str):
-            raise ValueError("Section heading and overview must be strings.")
-        if not isinstance(raw_subheadings, list):
-            raise ValueError(f"Section '{heading}' has invalid subheadings.")
-        heading, overview = heading.strip(), overview.strip()
-        if not heading:
-            raise ValueError("A section is missing its heading.")
-        if not overview:
-            raise ValueError(f"Section '{heading}' is missing its overview.")
-
-        subheadings: list[dict[str, Any]] = []
-        for sub in raw_subheadings:
-            if not isinstance(sub, dict):
-                raise ValueError("Each subheading must be an object.")
-            title = sub.get("title")
-            raw_points = sub.get("points")
-            if not isinstance(title, str):
-                raise ValueError("Subheading title must be a string.")
-            title = title.strip()
-            if not isinstance(raw_points, list):
-                raise ValueError("Subheading points must be a list.")
-            if not title or not raw_points or any(not isinstance(point, str) or not point.strip() for point in raw_points):
-                raise ValueError("Subheading title and points must be non-empty strings.")
-            subheadings.append({"title": title, "points": [point.strip() for point in raw_points]})
-
-        normalized_sections.append(
-            {
-                "heading": heading,
-                "overview": overview,
-                "subheadings": subheadings,
-            }
-        )
-    if any(not isinstance(item, str) or not item.strip() for item in payload["summary"]):
-        raise ValueError("Summary notes must be non-empty strings.")
-    summary_list = [item.strip() for item in payload["summary"]]
-
-    glossary: list[dict[str, str]] = []
-    for item in payload["glossary"]:
-        if not isinstance(item, dict):
-            raise ValueError("Each glossary entry must be an object.")
-        term, definition = item.get("term"), item.get("definition")
-        if not isinstance(term, str) or not isinstance(definition, str) or not term.strip() or not definition.strip():
-            raise ValueError("Glossary terms and definitions must be non-empty strings.")
-        glossary.append({"term": term.strip(), "definition": definition.strip()})
-
-    if any(not isinstance(item, str) or not item.strip() for item in payload["study_order"]):
-        raise ValueError("Study order items must be non-empty strings.")
-    study_order = [item.strip() for item in payload["study_order"]]
+    normalized_sections = [_validate_summary_section(section) for section in payload["sections"]]
+    summary_list = _validate_text_items(payload["summary"], "Summary notes")
+    glossary = _validate_glossary(payload["glossary"])
+    study_order = _validate_text_items(payload["study_order"], "Study order items")
 
     return {
         "sections": normalized_sections,

@@ -112,6 +112,40 @@ def _get_partial_agent_result(cache_key: str | None, data_key: str, provider_key
         }
 
 
+def _cache_study_pack_result(cache_key: str | None, result: dict[str, Any]) -> None:
+    """Store complete output or reusable successful agent sections."""
+    if not cache_key:
+        return
+    study_pack = result.get("study_pack")
+    providers = result.get("agent_providers")
+    with _CACHE_LOCK:
+        if study_pack and not result.get("error"):
+            _STUDY_PACK_CACHE[cache_key] = (copy.deepcopy(study_pack), dict(providers or {}))
+            _STUDY_PACK_CACHE.move_to_end(cache_key)
+            while len(_STUDY_PACK_CACHE) > _MAX_STUDY_PACK_CACHE:
+                _STUDY_PACK_CACHE.popitem(last=False)
+            _PARTIAL_STUDY_PACK_CACHE.pop(cache_key, None)
+            return
+
+        partial = _PARTIAL_STUDY_PACK_CACHE.get(cache_key, {}).copy()
+        successful_sections = (
+            ("summary_data", "summary_provider", "summary_error", None),
+            ("mcqs_data", "mcq_provider", "mcq_error", 20),
+            ("short_qa_data", "short_qa_provider", "short_qa_error", 5),
+        )
+        for data_key, provider_key, error_key, required_count in successful_sections:
+            value = result.get(data_key)
+            valid_count = required_count is None or (value and len(value) == required_count)
+            if value and valid_count and not result.get(error_key):
+                partial[data_key] = copy.deepcopy(value)
+                partial[provider_key] = result.get(provider_key)
+        if partial:
+            _PARTIAL_STUDY_PACK_CACHE[cache_key] = partial
+            _PARTIAL_STUDY_PACK_CACHE.move_to_end(cache_key)
+            while len(_PARTIAL_STUDY_PACK_CACHE) > _MAX_STUDY_PACK_CACHE:
+                _PARTIAL_STUDY_PACK_CACHE.popitem(last=False)
+
+
 def _run_summary_agent(state: SupervisorState):
     cached = _get_partial_agent_result(state.get("cache_key"), "summary_data", "summary_provider")
     if cached is not None:
@@ -251,30 +285,7 @@ def coordinate_study_pack(
             study_pack = result.get("study_pack")
             error = result.get("error")
             agent_providers = result.get("agent_providers")
-            if cache_key:
-                with _CACHE_LOCK:
-                    if study_pack and not error:
-                        _STUDY_PACK_CACHE[cache_key] = (copy.deepcopy(study_pack), dict(agent_providers or {}))
-                        _STUDY_PACK_CACHE.move_to_end(cache_key)
-                        while len(_STUDY_PACK_CACHE) > _MAX_STUDY_PACK_CACHE:
-                            _STUDY_PACK_CACHE.popitem(last=False)
-                        _PARTIAL_STUDY_PACK_CACHE.pop(cache_key, None)
-                    else:
-                        partial: dict[str, Any] = _PARTIAL_STUDY_PACK_CACHE.get(cache_key, {}).copy()
-                        if result.get("summary_data") and not result.get("summary_error"):
-                            partial["summary_data"] = copy.deepcopy(result["summary_data"])
-                            partial["summary_provider"] = result.get("summary_provider")
-                        if result.get("mcqs_data") and len(result["mcqs_data"]) == 20 and not result.get("mcq_error"):
-                            partial["mcqs_data"] = copy.deepcopy(result["mcqs_data"])
-                            partial["mcq_provider"] = result.get("mcq_provider")
-                        if result.get("short_qa_data") and len(result["short_qa_data"]) == 5 and not result.get("short_qa_error"):
-                            partial["short_qa_data"] = copy.deepcopy(result["short_qa_data"])
-                            partial["short_qa_provider"] = result.get("short_qa_provider")
-                        if partial:
-                            _PARTIAL_STUDY_PACK_CACHE[cache_key] = partial
-                            _PARTIAL_STUDY_PACK_CACHE.move_to_end(cache_key)
-                            while len(_PARTIAL_STUDY_PACK_CACHE) > _MAX_STUDY_PACK_CACHE:
-                                _PARTIAL_STUDY_PACK_CACHE.popitem(last=False)
+            _cache_study_pack_result(cache_key, result)
             span.set_outputs(
                 {
                     "has_study_pack": bool(study_pack),
