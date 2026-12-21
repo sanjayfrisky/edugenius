@@ -61,7 +61,7 @@ def test_rpc_failure_and_timeout_fail_closed(failure):
 
 
 def test_failure_diagnostics_are_sanitized_and_classified():
-    from modules.ai_generator import _rate_limit_error_metadata
+    from modules.ai_generator.rate_limiter import _rate_limit_error_metadata
 
     error = RuntimeError("safe type only")
     error.code = "PGRST202"
@@ -70,7 +70,7 @@ def test_failure_diagnostics_are_sanitized_and_classified():
 
 
 def test_missing_rpc_error_is_logged_without_exception_message(caplog):
-    from modules.ai_generator import _rate_limit_logger
+    from modules.ai_generator.rate_limiter import _rate_limit_logger
 
     failure = RuntimeError("Bearer super-secret-token")
     failure.code = "PGRST202"

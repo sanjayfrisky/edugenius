@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.utils.performance import timed_stream
-from modules.ai_generator import (
+from modules.ai_generator.generator import (
     _PROVIDER_LOCKS,
     _ordered_providers,
     _retry_delay,
@@ -95,7 +95,7 @@ class PerformanceTests(unittest.TestCase):
             {"name": "Primary", "key_env": "PRIMARY_KEY", "model_env": "PRIMARY_MODEL", "default_model": "p1", "generate": fail, "stream": lambda *_a: iter(())},
             {"name": "Fallback", "key_env": "FALLBACK_KEY", "model_env": "FALLBACK_MODEL", "default_model": "f1", "generate": succeed, "stream": lambda *_a: iter(())},
         )
-        with patch("modules.ai_generator._PROVIDERS", providers), patch.dict(
+        with patch("modules.ai_generator.generator._PROVIDERS", providers), patch.dict(
             "os.environ",
             {"PRIMARY_KEY": "test", "FALLBACK_KEY": "test", "AI_PROVIDER_ORDER": "Primary,Fallback"},
         ):
@@ -106,7 +106,7 @@ class PerformanceTests(unittest.TestCase):
 
     def test_provider_locks_allow_three_concurrent_calls(self):
         import threading
-        from modules import ai_generator
+        from modules.ai_generator import generator as ai_generator
 
         barrier = threading.Barrier(3)
 
@@ -125,7 +125,7 @@ class PerformanceTests(unittest.TestCase):
             },
         )
         results = []
-        with patch("modules.ai_generator._PROVIDERS", providers), patch.dict(
+        with patch("modules.ai_generator.generator._PROVIDERS", providers), patch.dict(
             "os.environ",
             {
                 "GEMINI_API_KEY": "test",
@@ -151,7 +151,7 @@ class PerformanceTests(unittest.TestCase):
         self.assertIn("Gemini", _PROVIDER_LOCKS)
 
     def test_provider_attempt_logs_queue_wait_fallback_and_token_metrics(self):
-        from modules import ai_generator
+        from modules.ai_generator import generator as ai_generator
 
         def fail(*_args):
             raise RuntimeError("primary failed")
@@ -178,8 +178,8 @@ class PerformanceTests(unittest.TestCase):
                 "stream": lambda *_a: iter(()),
             },
         )
-        with patch("modules.ai_generator._PROVIDERS", providers), patch(
-            "modules.ai_generator.log_stage"
+        with patch("modules.ai_generator.generator._PROVIDERS", providers), patch(
+            "modules.ai_generator.generator.log_stage"
         ) as mock_log_stage, patch.dict(
             "os.environ",
             {"PRIMARY_KEY": "test", "FALLBACK_KEY": "test", "AI_PROVIDER_ORDER": "Primary,Fallback"},
