@@ -1,18 +1,167 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
-  --background: #f8fafc;
-  --foreground: #0f172a;
+  --bg: #DDE3E8;
+  --surface: #F4F7F9;
+  --surface-2: #EAEFF3;
+  --border: #C3CCD4;
+  --primary: #3A0F34;
+  --primary-hover: #521A4A;
+  --primary-tint: #E9DCE7;
+  --accent-pink: #D46AA6;
+  --text: #1A1020;
+  --text-muted: #5A6470;
+  --on-primary: #FFFFFF;
+  --card-shadow: 0 1px 3px rgba(58, 15, 52, 0.08);
+  --glow-alpha: 0.08;
+  --grid-alpha: 0.05;
+  --bg-error: #F6E4E7;
+  --text-error: #8C1D35;
+  --bg-warning: #F2EBD9;
+  --text-warning: #6A4F14;
+  color-scheme: light;
+}
+
+.dark {
+  --bg: #170612;
+  --surface: #240D20;
+  --surface-2: #2E1429;
+  --border: #4A2A44;
+  --primary: #DDE3E8;
+  --primary-hover: #FFFFFF;
+  --primary-tint: #3A0F34;
+  --accent-pink: #D46AA6;
+  --text: #EEF2F5;
+  --text-muted: #A9B3BC;
+  --on-primary: #1A1020;
+  --card-shadow: 0 4px 18px rgba(12, 2, 10, 0.42), 0 0 0 1px rgba(212, 106, 166, 0.06);
+  --glow-alpha: 0.16;
+  --grid-alpha: 0.09;
+  --bg-error: #3B1624;
+  --text-error: #F4B8C4;
+  --bg-warning: #342616;
+  --text-warning: #EBD197;
+  color-scheme: dark;
+}
+
+html[data-theme-intensity="subtle"] {
+  --glow-alpha: 0.05;
+  --grid-alpha: 0.03;
+}
+
+html[data-theme-intensity="vivid"] {
+  --glow-alpha: 0.26;
+  --grid-alpha: 0.14;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --color-main: var(--bg);
+  --color-card: var(--surface);
+  --color-secondary: var(--surface-2);
+  --color-line: var(--border);
+  --color-line-strong: var(--border);
+  --color-accent: var(--primary);
+  --color-accent-hover: var(--primary-hover);
+  --color-accent-ink: var(--primary);
+  --color-accent-tint: var(--primary-tint);
+  --color-highlight: var(--accent-pink);
+  --color-on-primary: var(--on-primary);
+  --color-ink: var(--text);
+  --color-muted: var(--text-muted);
+  --color-success-soft: var(--primary-tint);
+  --color-success-ink: var(--primary);
+  --color-lavender-soft: var(--primary-tint);
+  --color-lavender-ink: var(--primary);
+  --color-warning-soft: var(--bg-warning);
+  --color-warning-ink: var(--text-warning);
+  --color-error-soft: var(--bg-error);
+  --color-error-ink: var(--text-error);
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+html {
+  scroll-behavior: smooth;
+}
+
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--bg);
+  color: var(--text);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+/* Subtle radial glow & faint perspective grid for chat stage */
+.aubergine-stage {
+  position: relative;
+  background:
+    radial-gradient(
+      68% 48% at 50% 18%,
+      rgba(212, 106, 166, var(--glow-alpha)) 0%,
+      transparent 72%
+    ),
+    var(--bg);
+}
+
+.aubergine-perspective-grid {
+  pointer-events: none;
+  position: absolute;
+  inset-x: 0;
+  bottom: 0;
+  height: 240px;
+  opacity: var(--grid-alpha);
+  background-image:
+    linear-gradient(to right, var(--accent-pink) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--accent-pink) 1px, transparent 1px);
+  background-size: 48px 36px;
+  transform: perspective(420px) rotateX(58deg);
+  transform-origin: bottom center;
+  mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.9), transparent 88%);
+}
+
+/* Hero outlined glowing text ("BEYOND.") */
+.hero-outline-text {
+  color: transparent;
+  -webkit-text-stroke: 1.5px var(--accent-pink);
+  text-shadow: 0 0 28px rgba(212, 106, 166, 0.35);
+}
+
+/* Enterprise glass-like surface card defaults */
+.saas-card {
+  background-color: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--card-shadow);
+  transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.saas-card-interactive:hover {
+  border-color: var(--accent-pink);
+  box-shadow: 0 6px 20px rgba(212, 106, 166, 0.14);
+}
+
+.saas-card-interactive:active {
+  transform: translateY(1px);
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
 }

@@ -4,6 +4,7 @@ from io import BytesIO
 import unittest
 from unittest.mock import MagicMock, patch
 
+from fastapi import HTTPException
 from reportlab.pdfgen import canvas
 
 from backend.ai.rag.ingestion import (
@@ -36,6 +37,25 @@ class TestTextCleaner(unittest.TestCase):
 
 
 class TestPdfValidationAndExtraction(unittest.TestCase):
+    def test_extract_pdf_pages_accepts_one_page(self):
+        pages = extract_pdf_pages(_build_sample_pdf(["Water evaporates from oceans."]))
+        self.assertEqual(len(pages), 1)
+        self.assertIn("Water evaporates", pages[0].text)
+
+    def test_extract_pdf_pages_accepts_fifteen_pages(self):
+        pages = extract_pdf_pages(_build_sample_pdf([f"Educational page {n}" for n in range(1, 16)]))
+        self.assertEqual(len(pages), 15)
+        self.assertEqual(pages[-1].page_number, 15)
+
+    def test_extract_pdf_pages_rejects_sixteen_pages_before_text_extraction(self):
+        pdf_bytes = _build_sample_pdf([f"Educational page {n}" for n in range(1, 17)])
+        with patch("backend.ai.rag.ingestion.PdfReader") as reader_factory:
+            reader_factory.return_value.pages = [MagicMock() for _ in range(16)]
+            with self.assertRaises(DocumentIngestionError) as ctx:
+                extract_pdf_pages(pdf_bytes)
+        self.assertIn("maximum limit of 15 pages", str(ctx.exception))
+        reader_factory.return_value.pages[0].extract_text.assert_not_called()
+
     def test_extract_pdf_pages_preserves_page_numbers(self):
         pdf_bytes = _build_sample_pdf(
             [
@@ -78,6 +98,69 @@ class TestPdfValidationAndExtraction(unittest.TestCase):
         with self.assertRaises(DocumentIngestionError):
             extract_pdf_pages(b"%PDF-1.4 corrupt-payload")
 
+    @patch("backend.ai.rag.diagnostics.update_ingestion_job")
+    def test_actual_pdf_reader_failure_remains_a_pdf_ingestion_error(self, stage_update):
+        pdf_bytes = b"%PDF-1.4 corrupt-payload"
+        with self.assertLogs("edugenius.agents", level="ERROR") as captured:
+            with self.assertRaises(DocumentIngestionError) as ctx:
+                extract_pdf_pages(
+                    pdf_bytes,
+                    AuthenticatedUser("user-1", access_token="test-token"),
+                    "job-1",
+                    "doc-1",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("PDF parsing failed (error_type=", "\n".join(captured.output))
+        self.assertEqual(stage_update.call_count, 2)
+
+    @patch("backend.ai.rag.diagnostics.update_ingestion_job")
+    def test_pdf_extraction_stage_start_update_error_is_not_relabelled_as_parse_error(
+        self, stage_update
+    ):
+        stage_update.side_effect = HTTPException(502, detail="database operation failed")
+        pdf_bytes = _build_sample_pdf(["Safe sample content"])
+
+        with self.assertLogs("edugenius.agents", level="ERROR") as captured:
+            with self.assertRaises(HTTPException) as ctx:
+                extract_pdf_pages(
+                    pdf_bytes,
+                    AuthenticatedUser("user-1", access_token="test-token"),
+                    "job-1",
+                    "doc-1",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("stage=pdf_extraction update_phase=stage_start", captured.output[-1])
+        self.assertIn("http_status=502", captured.output[-1])
+        self.assertIn("exception_type=HTTPException", captured.output[-1])
+        self.assertNotIn("database operation failed", captured.output[-1])
+
+    @patch("backend.ai.rag.diagnostics.update_ingestion_job")
+    def test_pdf_extraction_stage_completion_update_error_is_not_relabelled_as_parse_error(
+        self, stage_update
+    ):
+        stage_update.side_effect = [
+            None,
+            HTTPException(502, detail="database operation failed"),
+        ]
+        pdf_bytes = _build_sample_pdf(["Safe sample content"])
+
+        with self.assertLogs("edugenius.agents", level="ERROR") as captured:
+            with self.assertRaises(HTTPException) as ctx:
+                extract_pdf_pages(
+                    pdf_bytes,
+                    AuthenticatedUser("user-1", access_token="test-token"),
+                    "job-1",
+                    "doc-1",
+                )
+
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("stage=pdf_extraction update_phase=stage_completion", captured.output[-1])
+        self.assertIn("http_status=502", captured.output[-1])
+        self.assertIn("exception_type=HTTPException", captured.output[-1])
+        self.assertNotIn("database operation failed", captured.output[-1])
+
 
 class TestIngestDocumentWorkflow(unittest.TestCase):
     def setUp(self):
@@ -88,6 +171,7 @@ class TestIngestDocumentWorkflow(unittest.TestCase):
         )
 
     @patch("backend.ai.rag.ingestion.update_ingestion_job")
+    @patch("backend.ai.rag.diagnostics.update_ingestion_job")
     @patch("backend.ai.rag.ingestion.download_pdf_from_storage")
     @patch("backend.ai.rag.ingestion.create_ingestion_job")
     @patch("backend.ai.rag.ingestion.fetch_study_document")
@@ -96,6 +180,7 @@ class TestIngestDocumentWorkflow(unittest.TestCase):
         mock_fetch_doc: MagicMock,
         mock_create_job: MagicMock,
         mock_download: MagicMock,
+        mock_stage_update: MagicMock,
         mock_update_job: MagicMock,
     ):
         mock_fetch_doc.return_value = {
@@ -119,8 +204,13 @@ class TestIngestDocumentWorkflow(unittest.TestCase):
         self.assertEqual(result.document.total_pages, 1)
         self.assertEqual(result.document.pages[0].page_number, 1)
         self.assertIn("CPU scheduling", result.document.pages[0].text)
+        stages = [call.kwargs["updates"]["current_stage"] for call in mock_stage_update.call_args_list]
+        self.assertIn("storage_retrieval", stages)
+        self.assertIn("pdf_extraction", stages)
+        self.assertIn("text_cleaning", stages)
 
     @patch("backend.ai.rag.ingestion.update_ingestion_job")
+    @patch("backend.ai.rag.diagnostics.update_ingestion_job")
     @patch("backend.ai.rag.ingestion.download_pdf_from_storage")
     @patch("backend.ai.rag.ingestion.create_ingestion_job")
     @patch("backend.ai.rag.ingestion.fetch_study_document")
@@ -129,6 +219,7 @@ class TestIngestDocumentWorkflow(unittest.TestCase):
         mock_fetch_doc: MagicMock,
         mock_create_job: MagicMock,
         mock_download: MagicMock,
+        mock_stage_update: MagicMock,
         mock_update_job: MagicMock,
     ):
         mock_fetch_doc.return_value = {
@@ -148,7 +239,40 @@ class TestIngestDocumentWorkflow(unittest.TestCase):
         call_kwargs = mock_update_job.call_args.kwargs
         self.assertEqual(call_kwargs["job_id"], "job-2")
         self.assertEqual(call_kwargs["updates"]["status"], "failed")
-        self.assertIn("No readable text", call_kwargs["updates"]["error_message"])
+        self.assertEqual(call_kwargs["updates"]["error_message"], "Document ingestion failed.")
+        diagnostic_updates = [call.kwargs["updates"] for call in mock_stage_update.call_args_list]
+        self.assertTrue(any(update.get("failed_stage") == "text_cleaning" for update in diagnostic_updates))
+        self.assertTrue(any(update.get("error_category") == "pdf_text_error" for update in diagnostic_updates))
+
+    @patch("backend.ai.rag.ingestion.update_ingestion_job")
+    @patch("backend.ai.rag.diagnostics.update_ingestion_job")
+    @patch("backend.ai.rag.ingestion.download_pdf_from_storage")
+    @patch("backend.ai.rag.ingestion.create_ingestion_job")
+    @patch("backend.ai.rag.ingestion.fetch_study_document")
+    def test_existing_job_retry_reuses_file_and_records_storage_failure(
+        self,
+        mock_fetch_doc: MagicMock,
+        mock_create_job: MagicMock,
+        mock_download: MagicMock,
+        mock_stage_update: MagicMock,
+        mock_update_job: MagicMock,
+    ):
+        mock_fetch_doc.return_value = {
+            "id": "doc-1", "user_id": "user-123", "title": "OS Lecture",
+            "file_name": "os.pdf", "file_path": "user-123/existing/os.pdf",
+        }
+        mock_download.side_effect = DocumentIngestionError("Could not retrieve stored PDF.", status_code=502)
+
+        with self.assertRaises(DocumentIngestionError):
+            ingest_document(self.user, "doc-1", existing_job_id="job-old")
+
+        mock_fetch_doc.assert_called_once_with(self.user, "doc-1")
+        mock_download.assert_called_once_with(self.user, "user-123/existing/os.pdf")
+        mock_create_job.assert_not_called()
+        updates = [call.kwargs["updates"] for call in mock_stage_update.call_args_list]
+        self.assertTrue(any(update.get("failed_stage") == "storage_retrieval" for update in updates))
+        self.assertEqual(mock_update_job.call_args.kwargs["job_id"], "job-old")
+        self.assertEqual(mock_update_job.call_args.kwargs["updates"]["status"], "failed")
 
 
 if __name__ == "__main__":

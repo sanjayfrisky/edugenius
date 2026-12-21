@@ -5,6 +5,7 @@ from typing import Any
 from backend.ai.agents.mcq_agent.state import MCQState
 from backend.ai.llm_client import generate_response, generate_response_with_callback, stream_was_cancelled
 from backend.utils import MAX_LECTURE_CHARS, logger, normalize_difficulty
+from backend.utils.performance import measure_stage
 
 MAX_MCQ_GENERATION_ATTEMPTS = 3
 
@@ -38,16 +39,9 @@ Use exactly this JSON structure:
 
 Requirements:
 1. Generate EXACTLY {question_count} NEW unique MCQs (no duplicate or reworded identical questions).
-2. Do not repeat or rephrase any question in the existing list below.
-3. Every MCQ must have four options: A, B, C, and D.
-4. Every MCQ must include the correct answer key ("A", "B", "C", or "D") and an explanation.
-5. Adapt question complexity and phrasing to {difficulty} level.
-6. Stay strictly grounded in the uploaded source material; do NOT invent facts.
-7. Return valid JSON only, with no extra text.
-
-EXISTING QUESTIONS TO AVOID:
-{previous_questions}
-
+2. Every MCQ must have four options (A, B, C, D), the correct answer key, and an explanation.
+3. Adapt question complexity and phrasing to {difficulty} level.
+{avoid_section}
 LECTURE CONTENT:
 {lecture_text}
 """
@@ -70,15 +64,17 @@ def generate_mcqs_node(state: MCQState) -> dict[str, Any]:
     if question_count == 0:
         return {"raw_response": None}
 
-    previous_questions = (
-        "\n".join(f"- {mcq['question']}" for mcq in existing_mcqs)
+    avoid_section = (
+        "\nEXISTING QUESTIONS TO AVOID (do not repeat or rephrase):\n"
+        + "\n".join(f"- {mcq['question']}" for mcq in existing_mcqs)
+        + "\n"
         if existing_mcqs
-        else "None. This is the initial set."
+        else ""
     )
     prompt = MCQ_PROMPT_TEMPLATE.format(
         difficulty=level,
         question_count=question_count,
-        previous_questions=previous_questions,
+        avoid_section=avoid_section,
         lecture_text=lecture_text[:MAX_LECTURE_CHARS],
     )
 
@@ -92,15 +88,18 @@ def generate_mcqs_node(state: MCQState) -> dict[str, Any]:
     stream_callback = state.get("stream_callback")
     if stream_callback and stream_was_cancelled(stream_callback):
         return {"raw_response": None, "mcqs_data": None, "mcq_error": "Generation was stopped."}
-    if stream_callback:
-        stream_callback({"type": "agent_start", "agent": "Multiple-choice questions", "attempt": attempts})
-        raw_response, error, provider = generate_response_with_callback(
-            prompt,
-            5000,
-            lambda event: stream_callback({**event, "agent": "Multiple-choice questions", "attempt": attempts}),
-        )
-    else:
-        raw_response, error, provider = generate_response(prompt, max_tokens=5000)
+    stage = "mcq_generation_retry" if attempts > 1 else "mcq_generation"
+    with measure_stage(stage, agent_name="mcq", retry_count=attempts - 1):
+        if stream_callback:
+            stream_callback({"type": "agent_start", "agent": "Multiple-choice questions", "attempt": attempts})
+            raw_response, error, provider = generate_response_with_callback(
+                prompt,
+                4000,
+                lambda event: stream_callback({**event, "agent": "Multiple-choice questions", "attempt": attempts}),
+                agent_name="mcq",
+            )
+        else:
+            raw_response, error, provider = generate_response(prompt, max_tokens=4000, agent_name="mcq")
 
     if error or not raw_response:
         logger.error("MCQ Generation Agent provider failure: %s", error)

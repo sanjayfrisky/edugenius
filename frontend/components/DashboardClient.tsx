@@ -2,17 +2,23 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { BookOpen, ClipboardCheck, Layers, Sparkles } from "lucide-react";
-import ChatSidebar from "@/components/ChatSidebar";
+import { BookOpen, ClipboardCheck, LayoutGrid, Sparkles } from "lucide-react";
 import ChatView from "@/components/ChatView";
+import DashboardOverview from "@/components/DashboardOverview";
 import InputSection from "@/components/InputSection";
+import PluginsView from "@/components/PluginsView";
 import QuizView from "@/components/QuizView";
+import ResponsiveLayout from "@/components/ResponsiveLayout";
 import SettingsView from "@/components/SettingsView";
 import StudyMaterialsView from "@/components/StudyMaterialsView";
-import TopNav, { TopNavSection } from "@/components/TopNav";
+import { TopNavSection } from "@/components/TopNav";
 import {
   checkBackendHealth,
+  formatSafeProviderError,
   generateStudyPackApi,
+  getLatestIngestionJobForDocumentApi,
+  retryIngestionJobApi,
+  waitForIngestionJob,
   listStudyDocumentsApi,
   streamChatMessageApi,
   streamRagQuestionApi,
@@ -27,6 +33,7 @@ import {
   persistNewConversation,
   writeLocalConversations,
 } from "@/lib/chatStorage";
+import { deduplicateSources, formatSourcesSection } from "@/lib/citations";
 import { createClient } from "@/lib/supabase/client";
 import {
   AgentProviders,
@@ -35,6 +42,8 @@ import {
   Conversation,
   DifficultyLevel,
   HealthResponse,
+  IngestionJobStatus,
+  QuizAttemptRecord,
   SavedStudySession,
   StudyPack,
   StudyDocumentOption,
@@ -50,7 +59,7 @@ interface DashboardClientProps {
   user: AuthenticatedUser;
 }
 
-type DashboardSubTab = "generate" | "materials" | "quiz";
+type DashboardSubTab = "overview" | "generate" | "materials" | "quiz";
 
 function deriveConversationTitle(text: string): string {
   const cleaned = text.replace(/\s+/g, " ").trim();
@@ -61,21 +70,27 @@ function deriveConversationTitle(text: string): string {
 export default function DashboardClient({ user }: DashboardClientProps) {
   const router = useRouter();
   const studyStorageKey = `edugenius_sessions_v1_${user.id}`;
+  const practicedStorageKey = `edugenius_practiced_v1_${user.id}`;
+  const quizHistoryStorageKey = `edugenius_quiz_history_v1_${user.id}`;
+  const activeConversationStorageKey = `edugenius_active_conversation_v1_${user.id}`;
 
   // Navigation & layout state
   const [activeSection, setActiveSection] = useState<TopNavSection>("chat");
   const [dashboardTab, setDashboardTab] =
-    useState<DashboardSubTab>("generate");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+    useState<DashboardSubTab>("overview");
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // Study packs state (existing EduGenius features)
   const [sessions, setSessions] = useState<SavedStudySession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [questionsPracticed, setQuestionsPracticed] = useState(0);
+  const [quizHistory, setQuizHistory] = useState<QuizAttemptRecord[]>([]);
 
   // Chat conversations state
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [isLoadingConversations, setIsLoadingConversations] = useState(true);
   const [activeConversationId, setActiveConversationId] = useState<
     string | null
   >(null);
@@ -83,12 +98,26 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const [isSending, setIsSending] = useState(false);
   const streamControllerRef = useRef<AbortController | null>(null);
   const [isUploadingPdf, setIsUploadingPdf] = useState(false);
+  const [ingestionStatus, setIngestionStatus] = useState<string | null>(null);
+  const [ingestionJobId, setIngestionJobId] = useState<string | null>(null);
+  const [ingestionJobDetails, setIngestionJobDetails] = useState<IngestionJobStatus | null>(null);
+  const [loadedIngestionDocumentId, setLoadedIngestionDocumentId] = useState<string | null>(null);
+  const [isRetryingIngestion, setIsRetryingIngestion] = useState(false);
+  const [ingestionRetryError, setIngestionRetryError] = useState<string | null>(null);
+  const [ingestionRetryNotice, setIngestionRetryNotice] = useState<string | null>(null);
+  const retryingIngestionRef = useRef(false);
   const [isGeneratingPack, setIsGeneratingPack] = useState(false);
+  const generatingPackRef = useRef(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [studyDocuments, setStudyDocuments] = useState<StudyDocumentOption[]>([]);
   const [studyDocumentsUserId, setStudyDocumentsUserId] = useState<string | null>(null);
   const [loadedStudyDocumentsUserId, setLoadedStudyDocumentsUserId] = useState<string | null>(null);
-  const [selectedDocumentId, setSelectedDocumentId] = useState("");
+  const selectedDocumentStorageKey = `edugenius_selected_document_v1_${user.id}`;
+  const [selectedDocumentId, setSelectedDocumentId] = useState(() =>
+    typeof window === "undefined"
+      ? ""
+      : window.localStorage.getItem(selectedDocumentStorageKey) ?? ""
+  );
 
   // Backend health state
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -137,6 +166,20 @@ export default function DashboardClient({ user }: DashboardClientProps) {
             setActiveSessionId(parsed[0].id);
           }
         }
+        const rawPracticed = localStorage.getItem(practicedStorageKey);
+        if (rawPracticed) {
+          const parsedCount = Number(rawPracticed);
+          if (!Number.isNaN(parsedCount) && parsedCount >= 0) {
+            setQuestionsPracticed(parsedCount);
+          }
+        }
+        const rawQuizHistory = localStorage.getItem(quizHistoryStorageKey);
+        if (rawQuizHistory) {
+          const parsedHistory: QuizAttemptRecord[] = JSON.parse(rawQuizHistory);
+          if (Array.isArray(parsedHistory)) {
+            setQuizHistory(parsedHistory);
+          }
+        }
       } catch {
         // Ignore malformed local storage
       }
@@ -144,7 +187,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     return () => {
       active = false;
     };
-  }, [studyStorageKey]);
+  }, [studyStorageKey, practicedStorageKey, quizHistoryStorageKey]);
 
   useEffect(() => {
     try {
@@ -159,15 +202,21 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     let active = true;
     loadUserConversations(user.id).then(({ conversations: loaded }) => {
       if (!active) return;
-      if (loaded.length > 0) {
-        setConversations(loaded);
-        setActiveConversationId(loaded[0].id);
-      }
-    });
+      setConversations(loaded);
+      const savedId = window.localStorage.getItem(activeConversationStorageKey);
+      setActiveConversationId(loaded.some((conv) => conv.id === savedId) ? savedId : loaded[0]?.id ?? null);
+    }).finally(() => { if (active) setIsLoadingConversations(false); });
     return () => {
       active = false;
     };
-  }, [user.id]);
+  }, [user.id, activeConversationStorageKey]);
+
+  useEffect(() => {
+    try {
+      if (activeConversationId) window.localStorage.setItem(activeConversationStorageKey, activeConversationId);
+      else window.localStorage.removeItem(activeConversationStorageKey);
+    } catch { /* Ignore storage errors */ }
+  }, [activeConversationId, activeConversationStorageKey]);
 
   useEffect(() => {
     let active = true;
@@ -197,7 +246,59 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const isLoadingStudyDocuments = loadedStudyDocumentsUserId !== user.id;
   const activeSelectedDocumentId = visibleStudyDocuments.some(
     (document) => document.id === selectedDocumentId
-  ) ? selectedDocumentId : "";
+  )
+    ? selectedDocumentId
+    : !selectedDocumentId && !isLoadingStudyDocuments
+      ? visibleStudyDocuments[0]?.id ?? ""
+      : "";
+  const isLoadingIngestionJob = Boolean(
+    activeSelectedDocumentId && loadedIngestionDocumentId !== activeSelectedDocumentId
+  );
+
+  const handleSelectStudyDocument = (documentId: string) => {
+    setSelectedDocumentId(documentId);
+    setLoadedIngestionDocumentId(null);
+    setIngestionJobId(null);
+    setIngestionJobDetails(null);
+    setIngestionStatus(null);
+    setIngestionRetryError(null);
+    setIngestionRetryNotice(null);
+    if (documentId) window.localStorage.setItem(selectedDocumentStorageKey, documentId);
+    else window.localStorage.removeItem(selectedDocumentStorageKey);
+  };
+
+  useEffect(() => {
+    let active = true;
+    if (!activeSelectedDocumentId) {
+      return () => {
+        active = false;
+      };
+    }
+
+    getLatestIngestionJobForDocumentApi(activeSelectedDocumentId)
+      .then((job) => {
+        if (!active) return;
+        setIngestionJobDetails(job);
+        setIngestionJobId(job?.id ?? null);
+        setIngestionStatus(job?.status ?? null);
+      })
+      .catch((error) => {
+        if (!active) return;
+        setIngestionJobDetails(null);
+        setIngestionJobId(null);
+        setIngestionStatus(null);
+        setIngestionRetryError(
+          error instanceof Error ? error.message : "Could not load indexing status."
+        );
+      })
+      .finally(() => {
+      if (active) setLoadedIngestionDocumentId(activeSelectedDocumentId);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activeSelectedDocumentId]);
 
   // Keep localStorage synced for instant refresh persistence
   useEffect(() => {
@@ -270,14 +371,16 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   };
 
   const handleDeleteConversation = async (conversationId: string) => {
-    setConversations((prev) => {
-      const remaining = prev.filter((c) => c.id !== conversationId);
-      if (activeConversationId === conversationId) {
-        setActiveConversationId(remaining[0]?.id ?? null);
-      }
-      return remaining;
-    });
-    await persistDeleteConversation(conversationId, user.id);
+    try {
+      await persistDeleteConversation(conversationId, user.id);
+      setConversations((prev) => {
+        const remaining = prev.filter((c) => c.id !== conversationId);
+        if (activeConversationId === conversationId) setActiveConversationId(remaining[0]?.id ?? null);
+        return remaining;
+      });
+    } catch (error) {
+      setChatError(error instanceof Error ? error.message : "Could not delete conversation.");
+    }
   };
 
   const handleSendMessage = async (text: string) => {
@@ -296,19 +399,16 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       targetConv = await ensureActiveConversation(
         deriveConversationTitle(text)
       );
+      await persistMessages(user.id, [userMsg = {
+        id: generateUuid(), conversationId: targetConv.id, role: "user",
+        content: text, createdAt: new Date().toISOString(),
+      }]);
       const isFirstMessage = targetConv.messages.length === 0;
       const nextTitle =
         isFirstMessage && targetConv.title === "New Chat"
           ? deriveConversationTitle(text)
           : targetConv.title;
 
-      userMsg = {
-        id: generateUuid(),
-        conversationId: targetConv.id,
-        role: "user",
-        content: text,
-        createdAt: new Date().toISOString(),
-      };
       aiMsg = {
         id: generateUuid(),
         conversationId: targetConv.id,
@@ -349,7 +449,14 @@ export default function DashboardClient({ user }: DashboardClientProps) {
         } else if (event.type === "provider" && event.provider) {
           provider = event.provider;
         } else if (event.type === "sources" && event.sources) {
-          sources = event.sources;
+          sources = deduplicateSources(event.sources);
+          setConversations((prev) => prev.map((c) =>
+            c.id === targetConv!.id
+              ? { ...c, messages: c.messages.map((m) =>
+                  m.id === aiMsg!.id ? { ...m, sources } : m
+                ) }
+              : c
+          ));
         }
       };
       if (activeSelectedDocumentId) {
@@ -382,13 +489,9 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       if (!streamedText.trim() && !controller.signal.aborted) {
         throw new Error("The AI returned an empty response. Please try again.");
       }
-      let finalContent = streamedText;
-      if (sources.length > 0) {
-        const sourceLines = sources.map((source) =>
-          `[${source.source_id}] ${source.document_name}${source.page_number ? ` — page ${source.page_number}` : ""}`
-        );
-        finalContent += `\n\nSources:\n${sourceLines.join("\n")}`;
-      }
+      const sourceSection = formatSourcesSection(sources);
+      const finalContent = sourceSection ? `${streamedText}\n\n${sourceSection}` : streamedText;
+      const completedSources = sources.length > 0 ? sources : undefined;
       const completedAt = new Date().toISOString();
 
       setConversations((prev) =>
@@ -399,22 +502,30 @@ export default function DashboardClient({ user }: DashboardClientProps) {
                 title: nextTitle,
                 updatedAt: completedAt,
                 messages: c.messages.map((m) => m.id === aiMsg!.id
-                  ? { ...m, content: finalContent, provider: provider || undefined, createdAt: completedAt }
+                  ? { ...m, content: finalContent, provider: provider || undefined, sources: completedSources, createdAt: completedAt }
                   : m),
               }
             : c
         )
       );
 
-      await persistConversationUpdate(targetConv.id, user.id, {
-        title: nextTitle,
-        updatedAt: completedAt,
-      });
-      await persistMessages(user.id, [userMsg, { ...aiMsg, content: finalContent, provider: provider || undefined, createdAt: completedAt }]);
+      await persistMessages(user.id, [{ ...aiMsg, content: finalContent, provider: provider || undefined, sources: completedSources, createdAt: completedAt }]);
+      await persistConversationUpdate(targetConv.id, user.id, { title: nextTitle, updatedAt: completedAt });
     } catch (err) {
       if (targetConv && userMsg && aiMsg) {
         if (streamedText.trim()) {
-          const partial = { ...aiMsg, content: streamedText, provider: provider || undefined };
+          const sourceSection = formatSourcesSection(sources);
+          const partialContent = sourceSection ? `${streamedText}\n\n${sourceSection}` : streamedText;
+          const partial = {
+            ...aiMsg,
+            content: partialContent,
+            provider: provider || undefined,
+            sources: sources.length > 0 ? sources : undefined,
+          };
+          setConversations((prev) => prev.map((c) => c.id === targetConv!.id
+            ? { ...c, messages: c.messages.map((m) => m.id === aiMsg!.id ? partial : m) }
+            : c
+          ));
           await persistMessages(user.id, [userMsg, partial]);
         } else {
           setConversations((prev) => prev.map((c) => c.id === targetConv!.id
@@ -439,9 +550,22 @@ export default function DashboardClient({ user }: DashboardClientProps) {
 
   const handleAttachPdf = async (file: File) => {
     setChatError(null);
+    setIngestionRetryError(null);
+    setIngestionRetryNotice(null);
+    setIngestionJobId(null);
     setIsUploadingPdf(true);
     try {
       const data = await uploadPdfFile(file);
+      setIngestionJobId(data.ingestion_job_id);
+      setIngestionStatus(data.ingestion_status);
+      void waitForIngestionJob(data.ingestion_job_id, (job) => {
+        setIngestionJobDetails(job);
+        setIngestionStatus(job.status);
+        if (job.status === "completed") {
+          handleSelectStudyDocument(job.document_id);
+          void listStudyDocumentsApi().then(setStudyDocuments).catch(() => undefined);
+        }
+      }).catch(() => setIngestionStatus("status unavailable"));
       const cleanTitle = data.filename.replace(/\.pdf$/i, "");
       const targetConv = await ensureActiveConversation(cleanTitle);
       const now = new Date().toISOString();
@@ -471,19 +595,57 @@ export default function DashboardClient({ user }: DashboardClientProps) {
         )
       );
 
+      await persistMessages(user.id, [systemNotice]);
       await persistConversationUpdate(targetConv.id, user.id, {
         title: targetConv.messages.length === 0 ? cleanTitle : targetConv.title,
         contextText: data.extracted_text,
         attachmentName: data.filename,
         updatedAt: now,
       });
-      await persistMessages(user.id, [systemNotice]);
     } catch (err) {
       setChatError(
         err instanceof Error ? err.message : "Failed to extract PDF text."
       );
     } finally {
       setIsUploadingPdf(false);
+    }
+  };
+
+  const handleRetryIngestion = async () => {
+    if (!ingestionJobId || retryingIngestionRef.current) return;
+    retryingIngestionRef.current = true;
+    setIsRetryingIngestion(true);
+    setIngestionRetryError(null);
+    setIngestionRetryNotice(null);
+    try {
+      const job = await retryIngestionJobApi(ingestionJobId);
+      setIngestionJobDetails(job);
+      setIngestionStatus(job.status);
+      setIngestionRetryNotice("Retry queued. Checking indexing status...");
+      void waitForIngestionJob(ingestionJobId, (currentJob) => {
+        setIngestionJobDetails(currentJob);
+        setIngestionStatus(currentJob.status);
+        if (currentJob.status === "completed") {
+          setIngestionRetryNotice("PDF indexing completed successfully.");
+        } else if (currentJob.status === "failed") {
+          setIngestionRetryNotice("Indexing failed again. Review the job status before retrying.");
+        }
+        if (currentJob.status === "completed") {
+          handleSelectStudyDocument(currentJob.document_id);
+          void listStudyDocumentsApi().then(setStudyDocuments).catch(() => undefined);
+        }
+      }).catch(() => {
+        setIngestionStatus("status unavailable");
+        setIngestionRetryNotice("Retry was queued, but its current status is unavailable.");
+      });
+    } catch (error) {
+      setIngestionRetryNotice(null);
+      setIngestionRetryError(
+        error instanceof Error ? error.message : "Could not retry PDF indexing."
+      );
+    } finally {
+      retryingIngestionRef.current = false;
+      setIsRetryingIngestion(false);
     }
   };
 
@@ -533,7 +695,8 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   };
 
   const handleGenerateStudyPackFromContext = async () => {
-    if (!activeConversation?.contextText) return;
+    if (!activeConversation?.contextText || generatingPackRef.current) return;
+    generatingPackRef.current = true;
     setChatError(null);
     setIsGeneratingPack(true);
     try {
@@ -554,11 +717,10 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       );
     } catch (err) {
       setChatError(
-        err instanceof Error
-          ? err.message
-          : "Study pack generation failed."
+        formatSafeProviderError(err, "Study pack generation failed.")
       );
     } finally {
+      generatingPackRef.current = false;
       setIsGeneratingPack(false);
     }
   };
@@ -568,199 +730,245 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     setActiveSection("dashboard");
   };
 
+  const handleQuizSubmitted = (summary: {
+    answeredCount: number;
+    score: number;
+    total: number;
+    percentage: number;
+    weakTopics: string[];
+    strongTopics: string[];
+  }) => {
+    setQuestionsPracticed((prev) => {
+      const next = prev + summary.answeredCount;
+      try {
+        localStorage.setItem(practicedStorageKey, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+    const record: QuizAttemptRecord = {
+      id: generateUuid(),
+      title: activeSession?.title || "Study Guide Quiz",
+      score: summary.score,
+      total: summary.total,
+      percentage: summary.percentage,
+      difficulty: activeSession?.difficulty,
+      weakTopics: summary.weakTopics,
+      strongTopics: summary.strongTopics,
+      submittedAt: new Date().toISOString(),
+    };
+    setQuizHistory((prev) => {
+      const next = [record, ...prev].slice(0, 20);
+      try {
+        localStorage.setItem(quizHistoryStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleClearLocalData = () => {
+    setSessions([]);
+    setActiveSessionId(null);
+    setQuestionsPracticed(0);
+    setQuizHistory([]);
+    try {
+      localStorage.removeItem(studyStorageKey);
+      localStorage.removeItem(practicedStorageKey);
+      localStorage.removeItem(quizHistoryStorageKey);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50">
-      <TopNav
-        activeSection={activeSection}
-        onSelectSection={setActiveSection}
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
-        onToggleMobileDrawer={() => setMobileDrawerOpen((prev) => !prev)}
-        backendOnline={backendOnline}
-        user={{ fullName: user.fullName, email: user.email }}
-        onLogout={handleLogout}
-        isLoggingOut={isLoggingOut}
-      />
-
-      <div className="flex pt-16">
-        <ChatSidebar
-          conversations={conversations}
-          activeConversationId={activeConversationId}
-          onNewChat={handleNewChat}
-          onSelectConversation={handleSelectConversation}
-          onRenameConversation={handleRenameConversation}
-          onDeleteConversation={handleDeleteConversation}
-          sidebarOpen={sidebarOpen}
-          mobileOpen={mobileDrawerOpen}
-          onCloseMobile={() => setMobileDrawerOpen(false)}
-          user={{ fullName: user.fullName, email: user.email }}
-          onOpenSettings={() => setActiveSection("settings")}
-          onLogout={handleLogout}
-          isLoggingOut={isLoggingOut}
+    <ResponsiveLayout
+      activeSection={activeSection}
+      onSelectSection={setActiveSection}
+      mobileDrawerOpen={mobileDrawerOpen}
+      onToggleMobileDrawer={() => setMobileDrawerOpen((prev) => !prev)}
+      onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
+      sidebarCollapsed={sidebarCollapsed}
+      onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+      backendOnline={backendOnline}
+      user={{ fullName: user.fullName, email: user.email }}
+      conversations={conversations}
+      activeConversationId={activeConversationId}
+      onNewChat={handleNewChat}
+      onSelectConversation={handleSelectConversation}
+      onRenameConversation={handleRenameConversation}
+      onDeleteConversation={handleDeleteConversation}
+      isLoadingConversations={isLoadingConversations}
+      onLogout={handleLogout}
+      isLoggingOut={isLoggingOut}
+    >
+      {activeSection === "chat" && (
+        <ChatView
+          conversation={activeConversation}
+          difficulty={difficulty}
+          onChangeDifficulty={setDifficulty}
+          onSendMessage={handleSendMessage}
+          onStopGeneration={handleStopGeneration}
+          onAttachPdf={handleAttachPdf}
+          onClearAttachment={handleClearAttachment}
+          onGenerateStudyPackFromContext={
+            handleGenerateStudyPackFromContext
+          }
+          onOpenDashboardTab={openDashboardTab}
+          studyDocuments={visibleStudyDocuments}
+          selectedDocumentId={activeSelectedDocumentId}
+          onSelectStudyDocument={handleSelectStudyDocument}
+          isLoadingStudyDocuments={isLoadingStudyDocuments}
+          isLoadingIngestionJob={isLoadingIngestionJob}
+          ingestionJobDetails={ingestionJobDetails}
+          hasStudyPack={Boolean(activeSession)}
+          isSending={isSending}
+          isUploadingPdf={isUploadingPdf}
+          ingestionStatus={ingestionStatus}
+          ingestionJobId={ingestionJobId}
+          isRetryingIngestion={isRetryingIngestion}
+          ingestionRetryError={ingestionRetryError}
+          ingestionRetryNotice={ingestionRetryNotice}
+          onRetryIngestion={handleRetryIngestion}
+          isGeneratingPack={isGeneratingPack}
+          errorMessage={chatError}
         />
+      )}
 
-        <main className="min-w-0 flex-1">
-          {activeSection === "chat" && (
-            <ChatView
-              conversation={activeConversation}
-              difficulty={difficulty}
-              onChangeDifficulty={setDifficulty}
-              onSendMessage={handleSendMessage}
-              onStopGeneration={handleStopGeneration}
-              onAttachPdf={handleAttachPdf}
-              onClearAttachment={handleClearAttachment}
-              onGenerateStudyPackFromContext={
-                handleGenerateStudyPackFromContext
-              }
-              onOpenDashboardTab={openDashboardTab}
+      {activeSection === "dashboard" && (
+        <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8">
+          <header className="saas-card p-6">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <div className="inline-flex items-center gap-2 rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success-ink">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Study Guide Studio
+                </div>
+                <h1 className="mt-2 text-2xl font-bold tracking-tight text-ink">
+                  Welcome back, {user.fullName}
+                </h1>
+              </div>
+
+              {/* Dashboard Sub-navigation */}
+              <div className="flex flex-wrap gap-1.5 rounded-xl bg-secondary p-1">
+                {(
+                  [
+                    {
+                      id: "overview",
+                      label: "Overview",
+                      icon: LayoutGrid,
+                    },
+                    {
+                      id: "generate",
+                      label: "Generate Study Guide",
+                      icon: Sparkles,
+                    },
+                    {
+                      id: "materials",
+                      label: "My Study Materials",
+                      icon: BookOpen,
+                    },
+                    {
+                      id: "quiz",
+                      label: "Quiz (20 MCQs)",
+                      icon: ClipboardCheck,
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const Icon = tab.icon;
+                  const isActive = dashboardTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setDashboardTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                        isActive
+                          ? "bg-card text-accent-ink shadow-xs"
+                          : "text-muted hover:text-ink"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </header>
+
+          {dashboardTab === "overview" && (
+            <DashboardOverview
+              userName={user.fullName}
+              sessions={sessions}
               studyDocuments={visibleStudyDocuments}
-              selectedDocumentId={activeSelectedDocumentId}
-              onSelectStudyDocument={setSelectedDocumentId}
-              isLoadingStudyDocuments={isLoadingStudyDocuments}
-              hasStudyPack={Boolean(activeSession)}
-              isSending={isSending}
-              isUploadingPdf={isUploadingPdf}
-              isGeneratingPack={isGeneratingPack}
-              errorMessage={chatError}
+              conversations={conversations}
+              questionsPracticed={questionsPracticed}
+              quizHistory={quizHistory}
+              onSelectTab={setDashboardTab}
+              onSelectSession={setActiveSessionId}
+              onOpenConversation={(convId) => {
+                handleSelectConversation(convId);
+                setActiveSection("chat");
+              }}
+              onUploadLecturePdf={() => setActiveSection("chat")}
             />
           )}
 
-          {activeSection === "dashboard" && (
-            <div className="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-8">
-              <header className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <div className="inline-flex items-center gap-2 rounded-full bg-indigo-50 px-3 py-1 text-xs font-semibold text-indigo-700">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      Study Guide Studio
-                    </div>
-                    <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900">
-                      Welcome back, {user.fullName}
-                    </h1>
-                  </div>
-
-                  {/* Dashboard Sub-navigation */}
-                  <div className="flex flex-wrap gap-1.5 rounded-xl bg-slate-100 p-1">
-                    {(
-                      [
-                        {
-                          id: "generate",
-                          label: "Generate Study Guide",
-                          icon: Sparkles,
-                        },
-                        {
-                          id: "materials",
-                          label: "My Study Materials",
-                          icon: BookOpen,
-                        },
-                        {
-                          id: "quiz",
-                          label: "Quiz (20 MCQs)",
-                          icon: ClipboardCheck,
-                        },
-                      ] as const
-                    ).map((tab) => {
-                      const Icon = tab.icon;
-                      const isActive = dashboardTab === tab.id;
-                      return (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setDashboardTab(tab.id)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                            isActive
-                              ? "bg-white text-indigo-700 shadow-xs"
-                              : "text-slate-600 hover:text-slate-900"
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" />
-                          {tab.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="mt-5 grid gap-3 sm:grid-cols-3">
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                      <Layers className="h-4 w-4 text-indigo-600" />
-                      Saved Study Guides
-                    </div>
-                    <p className="mt-1 text-xl font-bold text-slate-900">
-                      {sessions.length}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                      <BookOpen className="h-4 w-4 text-indigo-600" />
-                      Active Study Pack
-                    </div>
-                    <p className="mt-1 truncate text-sm font-semibold text-slate-900">
-                      {activeSession ? activeSession.title : "None generated"}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
-                      <ClipboardCheck className="h-4 w-4 text-indigo-600" />
-                      AI Providers Ready
-                    </div>
-                    <p className="mt-1 text-sm font-semibold text-slate-900">
-                      {health?.configured_providers.length
-                        ? health.configured_providers.join(" → ")
-                        : backendOnline === false
-                        ? "Backend Offline"
-                        : "Checking..."}
-                    </p>
-                  </div>
-                </div>
-              </header>
-
-              {dashboardTab === "generate" && (
-                <InputSection onStudyPackGenerated={handleStudyPackGenerated} />
-              )}
-
-              {dashboardTab === "materials" && (
-                <StudyMaterialsView
-                  sessions={sessions}
-                  activeSession={activeSession}
-                  onSelectSession={setActiveSessionId}
-                  onStartQuiz={() => setDashboardTab("quiz")}
-                  onGoToGenerate={() => setDashboardTab("generate")}
-                />
-              )}
-
-              {dashboardTab === "quiz" && (
-                <QuizView
-                  key={activeSession?.id ?? "empty"}
-                  mcqs={activeSession?.studyPack.mcqs ?? []}
-                  title={activeSession?.title}
-                  onGoToGenerate={() => setDashboardTab("generate")}
-                />
-              )}
-            </div>
+          {dashboardTab === "generate" && (
+            <InputSection onStudyPackGenerated={handleStudyPackGenerated} />
           )}
 
-          {activeSection === "settings" && (
-            <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-8">
-              <div>
-                <h1 className="text-2xl font-bold text-slate-900">Settings</h1>
-                <p className="mt-1 text-sm text-slate-500">
-                  Inspect backend connectivity and configured AI provider
-                  fallback status.
-                </p>
-              </div>
-              <SettingsView
-                health={health}
-                backendOnline={backendOnline}
-                onRefreshHealth={refreshHealth}
-              />
-            </div>
+          {dashboardTab === "materials" && (
+            <StudyMaterialsView
+              sessions={sessions}
+              activeSession={activeSession}
+              onSelectSession={setActiveSessionId}
+              onStartQuiz={() => setDashboardTab("quiz")}
+              onGoToGenerate={() => setDashboardTab("generate")}
+            />
           )}
-        </main>
-      </div>
-    </div>
+
+          {dashboardTab === "quiz" && (
+            <QuizView
+              key={activeSession?.id ?? "empty"}
+              mcqs={activeSession?.studyPack.mcqs ?? []}
+              title={activeSession?.title}
+              onGoToGenerate={() => setDashboardTab("generate")}
+              onQuizSubmitted={handleQuizSubmitted}
+            />
+          )}
+        </div>
+      )}
+
+      {activeSection === "plugins" && <PluginsView />}
+
+      {activeSection === "settings" && (
+        <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:px-8">
+          <div>
+            <h1 className="text-2xl font-bold text-ink">
+              Settings
+            </h1>
+            <p className="mt-1 text-sm text-muted">
+              Manage your profile, appearance, notifications, integrations, and
+              AI backend status.
+            </p>
+          </div>
+          <SettingsView
+            health={health}
+            backendOnline={backendOnline}
+            onRefreshHealth={refreshHealth}
+            user={user}
+            conversations={conversations}
+            onClearLocalData={handleClearLocalData}
+            onOpenPlugins={() => setActiveSection("plugins")}
+            onLogout={handleLogout}
+            isLoggingOut={isLoggingOut}
+          />
+        </div>
+      )}
+    </ResponsiveLayout>
   );
 }

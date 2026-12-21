@@ -1,5 +1,8 @@
 """Q&A chat endpoint grounded in study material."""
 
+import os
+import time
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
@@ -8,13 +11,24 @@ from backend.core.security import AuthenticatedUser, get_current_user
 from backend.models.chat import ChatRequest, ChatResponse
 from backend.utils import MAX_LECTURE_CHARS, normalize_difficulty
 from backend.utils.sse import encode_sse
+from backend.utils.performance import log_stage, measure_stage, timed_stream
 
 router = APIRouter()
 
 
-def _stream_chat_answer(prompt: str):
+def _preferred_chat_order() -> str | None:
+    """Return an optional chat-only provider priority without changing defaults."""
+    return os.getenv("CHAT_AI_PROVIDER_ORDER", "").strip() or None
+
+
+def _stream_chat_answer(prompt: str, provider_order: str | None = None):
     try:
-        for event in stream_response(prompt, max_tokens=1500):
+        if provider_order:
+            source = stream_response(prompt, max_tokens=1500, provider_order=provider_order)
+        else:
+            source = stream_response(prompt, max_tokens=1500)
+        events = timed_stream(source)
+        for event in events:
             yield encode_sse(event)
             if event.get("type") in {"done", "error"}:
                 return
@@ -53,9 +67,15 @@ def chat_qa(
             detail="A question is required.",
         )
 
-    level = normalize_difficulty(payload.difficulty)
+    intent_started = time.perf_counter()
     context = payload.context.strip()
-    if context:
+    intent = "document_context" if context else "general_chat"
+    log_stage(
+        "intent_classification",
+        (time.perf_counter() - intent_started) * 1000,
+    )
+    level = normalize_difficulty(payload.difficulty)
+    if intent == "document_context":
         prompt = _GROUNDED_PROMPT_TEMPLATE.format(
             difficulty=level,
             context=context[:MAX_LECTURE_CHARS],
@@ -68,14 +88,24 @@ def chat_qa(
         )
     if payload.stream:
         return StreamingResponse(
-            _stream_chat_answer(prompt),
+            _stream_chat_answer(prompt, _preferred_chat_order()),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
             },
         )
-    answer, error, provider = generate_response(prompt, max_tokens=1500)
+    with measure_stage("total_response_generation"):
+        with measure_stage("llm_generation"):
+            preferred_order = _preferred_chat_order()
+            if preferred_order:
+                answer, error, provider = generate_response(
+                    prompt,
+                    max_tokens=1500,
+                    provider_order=preferred_order,
+                )
+            else:
+                answer, error, provider = generate_response(prompt, max_tokens=1500)
     if error or not answer:
         raise HTTPException(
             status_code=502,

@@ -52,20 +52,22 @@ export async function loadUserConversations(
       .eq("user_id", userId)
       .order("updated_at", { ascending: false });
 
-    if (convError || !convRows) {
+    if (convError) {
       return { conversations: local, source: "local" };
     }
 
     if (convRows.length === 0) {
+      writeLocalConversations(userId, []);
       return { conversations: local, source: "supabase" };
     }
 
     const convIds = convRows.map((c) => c.id);
-    const { data: msgRows } = await supabase
+    const { data: msgRows, error: msgError } = await supabase
       .from("messages")
       .select("id, conversation_id, role, content, provider, attachment_name, created_at")
       .in("conversation_id", convIds)
       .order("created_at", { ascending: true });
+    if (msgError) return { conversations: local, source: "local" };
 
     const messagesByConv = new Map<string, ChatMessage[]>();
     for (const row of msgRows ?? []) {
@@ -103,9 +105,8 @@ export async function loadUserConversations(
 export async function persistNewConversation(
   conv: Conversation
 ): Promise<void> {
-  try {
-    const supabase = createClient();
-    await supabase.from("conversations").insert({
+  const supabase = createClient();
+  const { error } = await supabase.from("conversations").insert({
       id: conv.id,
       user_id: conv.userId,
       title: conv.title,
@@ -114,9 +115,7 @@ export async function persistNewConversation(
       created_at: conv.createdAt,
       updated_at: conv.updatedAt,
     });
-  } catch {
-    // Fallback already persisted in localStorage
-  }
+  if (error) throw new Error(`Could not save conversation: ${error.message}`);
 }
 
 export async function persistConversationUpdate(
@@ -129,7 +128,6 @@ export async function persistConversationUpdate(
     updatedAt?: string;
   }
 ): Promise<void> {
-  try {
     const supabase = createClient();
     const payload: Record<string, string | null> = {};
     if (updates.title !== undefined) payload.title = updates.title;
@@ -139,30 +137,25 @@ export async function persistConversationUpdate(
       payload.attachment_name = updates.attachmentName;
     if (updates.updatedAt !== undefined) payload.updated_at = updates.updatedAt;
 
-    await supabase
+    const { error } = await supabase
       .from("conversations")
       .update(payload)
       .eq("id", conversationId)
       .eq("user_id", userId);
-  } catch {
-    // Fallback already persisted in localStorage
-  }
+    if (error) throw new Error(`Could not update conversation: ${error.message}`);
 }
 
 export async function persistDeleteConversation(
   conversationId: string,
   userId: string
 ): Promise<void> {
-  try {
     const supabase = createClient();
-    await supabase
+    const { error } = await supabase
       .from("conversations")
       .delete()
       .eq("id", conversationId)
       .eq("user_id", userId);
-  } catch {
-    // Fallback already persisted in localStorage
-  }
+    if (error) throw new Error(`Could not delete conversation: ${error.message}`);
 }
 
 export async function persistMessages(
@@ -170,9 +163,8 @@ export async function persistMessages(
   messages: ChatMessage[]
 ): Promise<void> {
   if (messages.length === 0) return;
-  try {
-    const supabase = createClient();
-    await supabase.from("messages").insert(
+  const supabase = createClient();
+  const { error } = await supabase.from("messages").upsert(
       messages.map((m) => ({
         id: m.id,
         conversation_id: m.conversationId,
@@ -183,8 +175,6 @@ export async function persistMessages(
         attachment_name: m.attachmentName ?? null,
         created_at: m.createdAt,
       }))
-    );
-  } catch {
-    // Fallback already persisted in localStorage
-  }
+    , { onConflict: "id" });
+  if (error) throw new Error(`Could not save chat messages: ${error.message}`);
 }

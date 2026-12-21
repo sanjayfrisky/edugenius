@@ -82,6 +82,17 @@ class TestMCQAgent(unittest.TestCase):
         self.assertIn(result["mcqs_data"][0]["answer"], {"A", "B", "C", "D"})
         self.assertTrue(result["mcqs_data"][0]["explanation"])
 
+    def test_invalid_answer_and_missing_explanation_are_regenerated(self):
+        initial = [_mcq(i) for i in range(18)]
+        invalid_answer = _mcq(18)
+        invalid_answer["answer"] = "E"
+        missing_explanation = _mcq(19)
+        missing_explanation.pop("explanation")
+        result, generate = self._invoke_with_responses(initial + [invalid_answer, missing_explanation], [_mcq(20), _mcq(21)])
+        self.assertEqual(len(result["mcqs_data"]), 20)
+        self.assertTrue(all(item["explanation"] for item in result["mcqs_data"]))
+        self.assertEqual(generate.call_count, 2)
+
     def test_study_pack_assembly_receives_exactly_20_valid_mcqs(self):
         result, _ = self._invoke_with_responses([_mcq(i) for i in range(22)])
         assembled = assemble_study_pack_node({

@@ -2,44 +2,60 @@
 
 from typing import Any
 
+from backend.ai.agents.summary_agent.nodes.generate import SUMMARY_PROMPT_TEMPLATE
+from backend.ai.llm_client import generate_response
 from backend.ai.agents.summary_agent.state import SummaryState
-from backend.utils import logger, parse_json_response
+from backend.utils import MAX_LECTURE_CHARS, logger, parse_json_response
+from backend.utils.performance import measure_stage
+
+MAX_REPAIR_RESPONSE_CHARS = 16000
 
 
 def _validate_summary_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    required_keys = ("sections", "glossary", "study_order")
+    required_keys = ("sections", "summary", "glossary", "study_order")
     for key in required_keys:
         if key not in payload or not isinstance(payload[key], list):
             raise ValueError(f"Summary Agent missing or invalid list: '{key}'")
 
     if len(payload["sections"]) == 0:
         raise ValueError("Summary Agent returned no structured sections.")
+    if not payload["summary"]:
+        raise ValueError("Summary Agent returned no summary notes.")
+    if not payload["study_order"]:
+        raise ValueError("Summary Agent returned no study order.")
 
     normalized_sections: list[dict[str, Any]] = []
-    derived_summary: list[str] = []
 
     for section in payload["sections"]:
         if not isinstance(section, dict):
             raise ValueError("Each section must be an object.")
-        heading = str(section.get("heading", "")).strip()
-        overview = str(section.get("overview", "")).strip()
-        raw_subheadings = section.get("subheadings", [])
-        if not heading:
-            raise ValueError("A section is missing its heading.")
+        heading = section.get("heading")
+        overview = section.get("overview")
+        raw_subheadings = section.get("subheadings")
+        if not isinstance(heading, str) or not isinstance(overview, str):
+            raise ValueError("Section heading and overview must be strings.")
         if not isinstance(raw_subheadings, list):
             raise ValueError(f"Section '{heading}' has invalid subheadings.")
+        heading, overview = heading.strip(), overview.strip()
+        if not heading:
+            raise ValueError("A section is missing its heading.")
+        if not overview:
+            raise ValueError(f"Section '{heading}' is missing its overview.")
 
         subheadings: list[dict[str, Any]] = []
         for sub in raw_subheadings:
             if not isinstance(sub, dict):
                 raise ValueError("Each subheading must be an object.")
-            title = str(sub.get("title", "")).strip()
-            raw_points = sub.get("points", [])
+            title = sub.get("title")
+            raw_points = sub.get("points")
+            if not isinstance(title, str):
+                raise ValueError("Subheading title must be a string.")
+            title = title.strip()
             if not isinstance(raw_points, list):
                 raise ValueError("Subheading points must be a list.")
-            points = [str(pt).strip() for pt in raw_points if str(pt).strip()]
-            if title and points:
-                subheadings.append({"title": title, "points": points})
+            if not title or not raw_points or any(not isinstance(point, str) or not point.strip() for point in raw_points):
+                raise ValueError("Subheading title and points must be non-empty strings.")
+            subheadings.append({"title": title, "points": [point.strip() for point in raw_points]})
 
         normalized_sections.append(
             {
@@ -48,39 +64,22 @@ def _validate_summary_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 "subheadings": subheadings,
             }
         )
-        if overview:
-            derived_summary.append(f"{heading}: {overview}")
-        elif subheadings:
-            derived_summary.append(f"{heading}: {subheadings[0]['points'][0]}")
-
-    raw_summary = payload.get("summary", [])
-    summary_list = (
-        [str(item).strip() for item in raw_summary if str(item).strip()]
-        if isinstance(raw_summary, list)
-        else []
-    )
-    if not summary_list:
-        summary_list = derived_summary
-
-    if not summary_list:
-        raise ValueError("Summary Agent produced empty summary notes.")
+    if any(not isinstance(item, str) or not item.strip() for item in payload["summary"]):
+        raise ValueError("Summary notes must be non-empty strings.")
+    summary_list = [item.strip() for item in payload["summary"]]
 
     glossary: list[dict[str, str]] = []
     for item in payload["glossary"]:
         if not isinstance(item, dict):
-            continue
-        term = str(item.get("term", "")).strip()
-        definition = str(item.get("definition", "")).strip()
-        if term and definition:
-            glossary.append({"term": term, "definition": definition})
+            raise ValueError("Each glossary entry must be an object.")
+        term, definition = item.get("term"), item.get("definition")
+        if not isinstance(term, str) or not isinstance(definition, str) or not term.strip() or not definition.strip():
+            raise ValueError("Glossary terms and definitions must be non-empty strings.")
+        glossary.append({"term": term.strip(), "definition": definition.strip()})
 
-    study_order = [
-        str(item).strip()
-        for item in payload["study_order"]
-        if str(item).strip()
-    ]
-    if not study_order:
-        study_order = [sec["heading"] for sec in normalized_sections]
+    if any(not isinstance(item, str) or not item.strip() for item in payload["study_order"]):
+        raise ValueError("Study order items must be non-empty strings.")
+    study_order = [item.strip() for item in payload["study_order"]]
 
     return {
         "sections": normalized_sections,
@@ -88,6 +87,23 @@ def _validate_summary_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "glossary": glossary,
         "study_order": study_order,
     }
+
+
+def _repair_prompt(raw_response: str, error: Exception, difficulty: str, lecture_text: str) -> str:
+    """Ask once for a complete schema-valid replacement, never patch JSON text."""
+    schema_prompt = SUMMARY_PROMPT_TEMPLATE.format(
+        difficulty=difficulty,
+        lecture_text=lecture_text[:MAX_LECTURE_CHARS],
+    )
+    return (
+        f"{schema_prompt}\n\n"
+        "The prior response failed JSON/schema validation. Produce a complete replacement "
+        "using the same schema, grounded only in the lecture above. Do not copy malformed "
+        "JSON syntax, do not omit required fields, and do not add Markdown fences.\n"
+        f"Validation issue: {str(error)[:300]}\n"
+        "Prior response to repair (content may be truncated):\n"
+        f"{raw_response[:MAX_REPAIR_RESPONSE_CHARS]}"
+    )
 
 
 def validate_summary_node(state: SummaryState) -> dict[str, Any]:
@@ -99,8 +115,10 @@ def validate_summary_node(state: SummaryState) -> dict[str, Any]:
     provider = state.get("summary_provider")
 
     try:
-        parsed = parse_json_response(raw_response)
-        validated = _validate_summary_payload(parsed)
+        with measure_stage("summary_json_parsing", agent_name="summary"):
+            parsed = parse_json_response(raw_response)
+        with measure_stage("summary_json_validation", agent_name="summary"):
+            validated = _validate_summary_payload(parsed)
         logger.info(
             "Summary Notes Agent succeeded via %s (%d sections, %d glossary terms).",
             provider,
@@ -109,8 +127,38 @@ def validate_summary_node(state: SummaryState) -> dict[str, Any]:
         )
         return {"summary_data": validated, "summary_error": None}
     except (ValueError, TypeError) as exc:
-        logger.error("Summary Notes Agent validation error: %s", exc)
+        initial_error = exc
+        logger.warning("Summary Notes Agent output invalid; requesting one JSON repair (%s).", type(exc).__name__)
+
+    try:
+        repair_prompt = _repair_prompt(
+            raw_response,
+            initial_error,
+            str(state.get("difficulty") or "Beginner"),
+            str(state.get("lecture_text") or ""),
+        )
+        with measure_stage("summary_json_repair", agent_name="summary"):
+            repaired_response, repair_error, repair_provider = generate_response(
+                repair_prompt,
+                max_tokens=3000,
+                agent_name="summary_json_repair",
+            )
+            if repair_error or not repaired_response:
+                raise ValueError(repair_error or "Repair provider returned an empty response.")
+            with measure_stage("summary_json_parsing", agent_name="summary"):
+                repaired_payload = parse_json_response(repaired_response)
+            with measure_stage("summary_json_validation", agent_name="summary"):
+                validated = _validate_summary_payload(repaired_payload)
+        logger.info(
+            "Summary Notes Agent JSON repair succeeded via %s (%d sections).",
+            repair_provider,
+            len(validated["sections"]),
+        )
+        return {"summary_data": validated, "summary_error": None}
+    except Exception as repair_exc:
+        logger.error("Summary Notes Agent repair failed (%s).", type(repair_exc).__name__)
         return {
             "summary_data": None,
-            "summary_error": f"Summary Notes Agent returned invalid output: {exc}",
+            "summary_error": "Summary Notes Agent returned invalid output after one repair attempt: "
+            f"{repair_exc}",
         }

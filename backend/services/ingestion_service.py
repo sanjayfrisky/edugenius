@@ -7,6 +7,8 @@ from backend.ai.rag.chunking import chunk_document
 from backend.ai.rag.ingestion import ingest_document
 from backend.db.crud import fetch_ingestion_job
 from backend.ai.rag.vector_store import delete_document_chunks
+from backend.ai.rag.diagnostics import ingestion_stage
+from backend.utils.performance import measure_stage
 
 
 def process_document_ingestion(
@@ -26,7 +28,14 @@ def process_document_ingestion(
         document_id,
         existing_job_id=job_id,
     )
-    chunks = chunk_document(ingested.document)
+    chunk_metrics = {
+        "page_count": ingested.document.total_pages,
+        "character_count": ingested.document.total_characters,
+    }
+    with ingestion_stage(authenticated_user, ingested.job_id, document_id, "chunk_creation"):
+        with measure_stage("rag_chunk_creation", metrics=chunk_metrics):
+            chunks = chunk_document(ingested.document)
+            chunk_metrics["chunk_count"] = len(chunks)
     if job_id is None:
         # This is a new indexing attempt, so remove stale chunk indexes before
         # writing the new set. Existing-job resumes retain committed chunks.

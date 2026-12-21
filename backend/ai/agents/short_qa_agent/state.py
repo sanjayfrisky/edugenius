@@ -10,4 +10,5 @@ class ShortQAState(TypedDict, total=False):
     short_qa_data: list[dict[str, str]] | None
     short_qa_provider: str | None
     short_qa_error: str | None
+    generation_attempts: int
     stream_callback: Any

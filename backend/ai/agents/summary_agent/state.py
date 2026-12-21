@@ -11,3 +11,4 @@ class SummaryState(TypedDict, total=False):
     summary_provider: str | None
     summary_error: str | None
     stream_callback: Any
+    document_id: str | None

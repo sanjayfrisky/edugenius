@@ -6,6 +6,7 @@ from typing import Any, TypedDict
 class SupervisorState(TypedDict, total=False):
     lecture_text: str
     difficulty: str
+    cache_key: str | None
     summary_data: dict[str, Any] | None
     summary_provider: str | None
     summary_error: str | None

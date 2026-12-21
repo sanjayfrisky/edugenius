@@ -4,6 +4,7 @@ import {
   DifficultyLevel,
   GenerateStudyPackResponse,
   HealthResponse,
+  IngestionJobStatus,
   RAGResponse,
   StudyPack,
   StudyDocumentOption,
@@ -12,6 +13,31 @@ import {
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+
+const SAFE_PROVIDER_UNAVAILABLE_MESSAGE =
+  "AI providers are temporarily unavailable. Your uploaded document is safe. Please try again when a provider becomes available.";
+
+export function formatSafeProviderError(
+  error: unknown,
+  fallbackMessage = "Request failed. Please try again."
+): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const lowered = raw.toLowerCase();
+  if (
+    lowered.includes("all configured ai providers failed") ||
+    lowered.includes("daily_quota") ||
+    lowered.includes("rate_limit") ||
+    lowered.includes("queue timed out") ||
+    lowered.includes("temporarily unavailable") ||
+    lowered.includes("provider_unavailable")
+  ) {
+    const resetMatch = raw.match(/Earliest provider reset:\s*([^\n]+)/i);
+    return resetMatch
+      ? `${SAFE_PROVIDER_UNAVAILABLE_MESSAGE} (Next reset: ${resetMatch[1].trim()})`
+      : SAFE_PROVIDER_UNAVAILABLE_MESSAGE;
+  }
+  return raw || fallbackMessage;
+}
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const supabase = createClient();
@@ -73,6 +99,53 @@ export async function uploadPdfFile(file: File): Promise<UploadPdfResponse> {
   }
 
   return response.json();
+}
+
+export async function getIngestionJobStatusApi(jobId: string): Promise<IngestionJobStatus> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(`${API_BASE_URL}/api/ingestion/jobs/${encodeURIComponent(jobId)}`, {
+    headers: authHeaders,
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(await parseErrorMessage(response));
+  return response.json();
+}
+
+export async function getLatestIngestionJobForDocumentApi(
+  documentId: string
+): Promise<IngestionJobStatus | null> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(
+    `${API_BASE_URL}/api/ingestion/documents/${encodeURIComponent(documentId)}/latest-job`,
+    { headers: authHeaders, cache: "no-store" }
+  );
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(await parseErrorMessage(response));
+  return response.json();
+}
+
+export async function retryIngestionJobApi(jobId: string): Promise<IngestionJobStatus> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(
+    `${API_BASE_URL}/api/ingestion/retry/${encodeURIComponent(jobId)}`,
+    { method: "POST", headers: authHeaders }
+  );
+  if (!response.ok) throw new Error(await parseErrorMessage(response));
+  return response.json();
+}
+
+export async function waitForIngestionJob(
+  jobId: string,
+  onUpdate: (status: IngestionJobStatus) => void,
+  maxChecks = 30
+): Promise<IngestionJobStatus | null> {
+  for (let check = 0; check < maxChecks; check += 1) {
+    const status = await getIngestionJobStatusApi(jobId);
+    onUpdate(status);
+    if (status.status === "completed" || status.status === "failed") return status;
+    await new Promise((resolve) => window.setTimeout(resolve, 2000));
+  }
+  return null;
 }
 
 export async function generateStudyPackApi(
@@ -231,6 +304,13 @@ async function consumeAIEventStream(
       throw new Error("The response stream ended before completion.");
     }
   } catch (error) {
+    if (signal.aborted) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The fetch abort may already have closed the stream.
+      }
+    }
     if (!signal.aborted) throw error;
   } finally {
     reader.releaseLock();

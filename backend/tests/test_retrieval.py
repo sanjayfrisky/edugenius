@@ -4,7 +4,11 @@ from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
 
-from backend.ai.rag.retriever import RetrievalError, retrieve_chunks
+from backend.ai.rag.retriever import (
+    RetrievalError,
+    _extract_supabase_error_fields,
+    retrieve_chunks,
+)
 from backend.core.security import AuthenticatedUser
 
 
@@ -43,6 +47,89 @@ class TestSemanticRetrieval(unittest.TestCase):
         self.embed.assert_called_once_with(
             "Where is cellular energy produced?", task_type="RETRIEVAL_QUERY"
         )
+
+    def test_stage_callback_separates_query_embedding_from_vector_retrieval(self):
+        stages = []
+
+        retrieve_chunks(
+            self.user,
+            "ATP production",
+            embedding_fn=self.embed,
+            rpc_fn=self.rpc,
+            stage_callback=stages.append,
+        )
+
+        self.assertEqual(stages, ["query_embedding", "vector_retrieval"])
+
+    def test_extracts_only_allowlisted_supabase_error_fields(self):
+        class APIError(Exception):
+            code = "42501"
+            status_code = 403
+
+        error = APIError("raw SQL, token, prompt, and document content")
+        with patch("backend.ai.rag.retriever.current_request_id", return_value="rag-request-1"):
+            fields = _extract_supabase_error_fields(error)
+
+        self.assertEqual(
+            fields,
+            {
+                "error_code": "42501",
+                "http_status": 403,
+                "exception_class": "APIError",
+                "request_id": "rag-request-1",
+            },
+        )
+        self.assertNotIn("raw SQL", repr(fields))
+
+    def test_extracts_http_status_from_response_and_omits_invalid_code(self):
+        class APIError(Exception):
+            code = "42501; private details"
+            response = MagicMock(status_code=502)
+
+        with patch("backend.ai.rag.retriever.current_request_id", return_value="rag-request-2"):
+            fields = _extract_supabase_error_fields(APIError("not logged"))
+
+        self.assertIsNone(fields["error_code"])
+        self.assertEqual(fields["http_status"], 502)
+        self.assertEqual(fields["exception_class"], "APIError")
+
+    def test_installed_postgrest_api_error_reports_status_as_unavailable(self):
+        from postgrest.exceptions import APIError
+
+        error = APIError({"code": "42501", "message": "private", "details": None, "hint": None})
+        with patch("backend.ai.rag.retriever.current_request_id", return_value="rag-request-sdk"):
+            fields = _extract_supabase_error_fields(error)
+
+        self.assertEqual(fields["error_code"], "42501")
+        self.assertIsNone(fields["http_status"])
+        self.assertEqual(fields["exception_class"], "APIError")
+        self.assertEqual(fields["request_id"], "rag-request-sdk")
+
+    def test_rpc_failure_logs_structured_fields_without_exception_text(self):
+        class APIError(Exception):
+            code = "42501"
+            status_code = 403
+
+        error = APIError("private SQL and access token")
+        with (
+            patch("backend.ai.rag.retriever.current_request_id", return_value="rag-request-3"),
+            self.assertLogs("edugenius.rag.retrieval", level="ERROR") as captured,
+            self.assertRaises(RetrievalError),
+        ):
+            retrieve_chunks(
+                self.user,
+                "ATP production",
+                embedding_fn=self.embed,
+                rpc_fn=MagicMock(side_effect=error),
+            )
+
+        log_text = "\n".join(captured.output)
+        self.assertIn("request_id=rag-request-3", log_text)
+        self.assertIn("error_code=42501", log_text)
+        self.assertIn("http_status=403", log_text)
+        self.assertIn("exception_class=APIError", log_text)
+        self.assertNotIn("private SQL", log_text)
+        self.assertNotIn("access token", log_text)
 
     def test_passes_top_k_threshold_and_optional_document_filter_to_rpc(self):
         retrieve_chunks(

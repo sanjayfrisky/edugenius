@@ -6,6 +6,7 @@ from typing import Any
 from backend.ai.agents.mcq_agent.state import MCQState
 from backend.ai.agents.mcq_agent.nodes.generate import MAX_MCQ_GENERATION_ATTEMPTS
 from backend.utils import logger, parse_json_response
+from backend.utils.performance import measure_stage
 
 _REQUIRED_OPTION_KEYS = ("A", "B", "C", "D")
 
@@ -118,8 +119,10 @@ def validate_mcqs_node(state: MCQState) -> dict[str, Any]:
     provider = state.get("mcq_provider")
 
     try:
-        parsed = parse_json_response(raw_response)
-        validated = _validate_mcqs_payload(parsed, state.get("mcqs_data"))
+        with measure_stage("mcq_json_parsing", agent_name="mcq"):
+            parsed = parse_json_response(raw_response)
+        with measure_stage("mcq_json_validation", agent_name="mcq"):
+            validated = _validate_mcqs_payload(parsed, state.get("mcqs_data"))
         if len(validated) == 20:
             logger.info("MCQ Generation Agent succeeded via %s (20 valid MCQs).", provider)
             return {"mcqs_data": validated, "mcq_error": None}
@@ -127,9 +130,11 @@ def validate_mcqs_node(state: MCQState) -> dict[str, Any]:
         attempts = state.get("generation_attempts", 0)
         if attempts < MAX_MCQ_GENERATION_ATTEMPTS:
             logger.info(
-                "MCQ Agent has %d valid unique questions; retrying for %d missing.",
+                "mcq_validation_repair attempt=%d valid_count=%d requested_count=%d max_attempts=%d reason=insufficient_valid_questions",
+                attempts,
                 len(validated),
                 20 - len(validated),
+                MAX_MCQ_GENERATION_ATTEMPTS,
             )
             return {"mcqs_data": validated, "mcq_error": None}
 
@@ -143,7 +148,14 @@ def validate_mcqs_node(state: MCQState) -> dict[str, Any]:
         attempts = state.get("generation_attempts", 0)
         existing = state.get("mcqs_data") or []
         if attempts < MAX_MCQ_GENERATION_ATTEMPTS:
-            logger.warning("MCQ output could not be parsed; retrying generation: %s", exc)
+            logger.warning(
+                "mcq_validation_repair attempt=%d valid_count=%d requested_count=%d max_attempts=%d reason=invalid_json error_type=%s",
+                attempts,
+                len(existing),
+                20 - len(existing),
+                MAX_MCQ_GENERATION_ATTEMPTS,
+                type(exc).__name__,
+            )
             return {"mcqs_data": existing, "mcq_error": None}
         error = f"MCQ Agent returned invalid output after {attempts} attempts: {exc}"
         logger.error("MCQ Generation Agent validation error: %s", error)

@@ -50,6 +50,7 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   provider?: string;
+  sources?: RAGSource[];
   attachmentName?: string;
   createdAt: string;
 }
@@ -77,6 +78,8 @@ export interface RAGSource {
   document_name: string;
   page_number: number | null;
   similarity: number;
+  supporting_text?: string | null;
+  content?: string | null;
 }
 
 export interface RAGResponse {
@@ -96,6 +99,18 @@ export interface RAGResponse {
   }>;
 }
 
+export interface QuizAttemptRecord {
+  id: string;
+  title: string;
+  score: number;
+  total: number;
+  percentage: number;
+  difficulty?: DifficultyLevel;
+  weakTopics: string[];
+  strongTopics: string[];
+  submittedAt: string;
+}
+
 export interface StudyDocumentOption {
   id: string;
   name: string;
@@ -112,6 +127,23 @@ export interface UploadPdfResponse {
   extracted_text: string;
   filename: string;
   character_count: number;
+  document_id: string;
+  ingestion_job_id: string;
+  ingestion_status: string;
+}
+
+export interface IngestionJobStatus {
+  id: string;
+  document_id: string;
+  status: "pending" | "processing" | "completed" | "failed" | string;
+  total_chunks: number;
+  processed_chunks: number;
+  failed_chunks: number;
+  error_message?: string | null;
+  current_stage?: string | null;
+  failed_stage?: string | null;
+  error_category?: string | null;
+  diagnostic_message?: string | null;
 }
 
 export interface HealthResponse {
