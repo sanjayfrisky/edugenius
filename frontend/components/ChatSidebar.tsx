@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import ResizableSidebar from "@/components/ResizableSidebar";
+import useConversationGroups from "@/hooks/useConversationGroups";
 import { Conversation } from "@/types/study-pack";
 
 interface ChatSidebarProps {
@@ -37,26 +38,6 @@ interface ChatSidebarProps {
   onLogout: () => void;
   isLoggingOut: boolean;
   isLoadingConversations?: boolean;
-}
-
-type ConversationGroupLabel = "Today" | "Yesterday" | "Previous 7 days" | "Older";
-
-function getConversationGroup(conv: Conversation): ConversationGroupLabel {
-  const rawDate = conv.updatedAt || conv.createdAt;
-  const date = new Date(rawDate);
-  if (Number.isNaN(date.getTime())) return "Older";
-
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const startOfYesterday = new Date(startOfToday);
-  startOfYesterday.setDate(startOfToday.getDate() - 1);
-  const startOfLast7Days = new Date(startOfToday);
-  startOfLast7Days.setDate(startOfToday.getDate() - 7);
-
-  if (date >= startOfToday) return "Today";
-  if (date >= startOfYesterday) return "Yesterday";
-  if (date >= startOfLast7Days) return "Previous 7 days";
-  return "Older";
 }
 
 export default function ChatSidebar({
@@ -81,6 +62,7 @@ export default function ChatSidebar({
   const [editingTitle, setEditingTitle] = useState("");
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const groupedConversations = useConversationGroups(conversations, searchQuery);
   const menuRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
 
@@ -96,35 +78,6 @@ export default function ChatSidebar({
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
-
-  const filteredConversations = useMemo(
-    () =>
-      conversations.filter((conv) =>
-        conv.title.toLowerCase().includes(searchQuery.trim().toLowerCase())
-      ),
-    [conversations, searchQuery]
-  );
-
-  const groupedConversations = useMemo(() => {
-    const order: ConversationGroupLabel[] = [
-      "Today",
-      "Yesterday",
-      "Previous 7 days",
-      "Older",
-    ];
-    const buckets: Record<ConversationGroupLabel, Conversation[]> = {
-      Today: [],
-      Yesterday: [],
-      "Previous 7 days": [],
-      Older: [],
-    };
-    for (const conv of filteredConversations) {
-      buckets[getConversationGroup(conv)].push(conv);
-    }
-    return order
-      .map((label) => ({ label, items: buckets[label] }))
-      .filter((group) => group.items.length > 0);
-  }, [filteredConversations]);
 
   const startRename = (conv: Conversation) => {
     setEditingId(conv.id);

@@ -20,6 +20,49 @@ def _normalize_question(question: str) -> str:
     )
 
 
+def _validate_mcq_item(item: Any, index: int, seen: set[str]) -> dict[str, Any] | None:
+    """Validate one MCQ and reserve its normalized question if it is usable."""
+    if not isinstance(item, dict):
+        logger.warning("Skipping malformed MCQ object #%d.", index)
+        return None
+    question_value = item.get("question")
+    question = question_value.strip() if isinstance(question_value, str) else ""
+    if not question:
+        logger.warning("Skipping MCQ #%d with an empty or invalid question.", index)
+        return None
+    normalized = _normalize_question(question)
+    if not normalized:
+        logger.warning("Skipping MCQ #%d with no meaningful question text.", index)
+        return None
+    if normalized in seen:
+        logger.warning("Skipping duplicate MCQ at #%d.", index)
+        return None
+    options = item.get("options")
+    if not isinstance(options, dict):
+        logger.warning("Skipping MCQ #%d with missing options.", index)
+        return None
+    validated_options: dict[str, str] = {}
+    for key in _REQUIRED_OPTION_KEYS:
+        value = options.get(key)
+        option = value.strip() if isinstance(value, str) else ""
+        if not option:
+            logger.warning("Skipping MCQ #%d with incomplete options.", index)
+            return None
+        validated_options[key] = option
+    answer_value = item.get("answer")
+    answer = answer_value.strip().upper() if isinstance(answer_value, str) else ""
+    if answer not in _REQUIRED_OPTION_KEYS:
+        logger.warning("Skipping MCQ #%d with invalid answer key.", index)
+        return None
+    explanation_value = item.get("explanation")
+    explanation = explanation_value.strip() if isinstance(explanation_value, str) else ""
+    if not explanation:
+        logger.warning("Skipping MCQ #%d with missing explanation.", index)
+        return None
+    seen.add(normalized)
+    return {"question": question, "options": validated_options, "answer": answer, "explanation": explanation}
+
+
 def _validate_mcqs_payload(
     payload: dict[str, Any],
     existing_mcqs: list[dict[str, Any]] | None = None,
@@ -42,63 +85,9 @@ def _validate_mcqs_payload(
     for idx, item in enumerate(mcqs, start=1):
         if len(validated_mcqs) >= 20:
             break
-        if not isinstance(item, dict):
-            logger.warning("Skipping malformed MCQ object #%d.", idx)
-            continue
-
-        question_value = item.get("question")
-        question = question_value.strip() if isinstance(question_value, str) else ""
-        if not question:
-            logger.warning("Skipping MCQ #%d with an empty or invalid question.", idx)
-            continue
-
-        normalized_q = _normalize_question(question)
-        if not normalized_q:
-            logger.warning("Skipping MCQ #%d with no meaningful question text.", idx)
-            continue
-        if normalized_q in seen_mcq_questions:
-            logger.warning("Skipping duplicate MCQ at #%d.", idx)
-            continue
-
-        options = item.get("options")
-        if not isinstance(options, dict):
-            logger.warning("Skipping MCQ #%d with missing options.", idx)
-            continue
-
-        validated_options: dict[str, str] = {}
-        invalid_options = False
-        for key in _REQUIRED_OPTION_KEYS:
-            option_value = options.get(key)
-            val = option_value.strip() if isinstance(option_value, str) else ""
-            if not val:
-                invalid_options = True
-                break
-            validated_options[key] = val
-        if invalid_options:
-            logger.warning("Skipping MCQ #%d with incomplete options.", idx)
-            continue
-
-        answer_value = item.get("answer")
-        answer = answer_value.strip().upper() if isinstance(answer_value, str) else ""
-        if answer not in _REQUIRED_OPTION_KEYS:
-            logger.warning("Skipping MCQ #%d with invalid answer key.", idx)
-            continue
-
-        explanation_value = item.get("explanation")
-        explanation = explanation_value.strip() if isinstance(explanation_value, str) else ""
-        if not explanation:
-            logger.warning("Skipping MCQ #%d with missing explanation.", idx)
-            continue
-
-        seen_mcq_questions.add(normalized_q)
-        validated_mcqs.append(
-            {
-                "question": question,
-                "options": validated_options,
-                "answer": answer,
-                "explanation": explanation,
-            }
-        )
+        validated = _validate_mcq_item(item, idx, seen_mcq_questions)
+        if validated is not None:
+            validated_mcqs.append(validated)
 
     raw_count = len(mcqs)
     if raw_count != 20:

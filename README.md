@@ -2,6 +2,31 @@
 
 EduGenius.AI is an AI study assistant that turns course PDFs and lecture material into searchable study resources. Students can upload documents, ask questions grounded in their own material, and generate study packs with summaries, multiple-choice questions, short-answer questions, a glossary, and a suggested study order. The app also supports streaming answers, document ingestion and retrieval, authentication, and study-material exports.
 
+## Project 01: Study Guide Generator
+
+> “Upload any lecture PDF, get a complete study pack.”
+
+### Problem statement
+
+Students often have lecture PDFs and syllabus notes but limited time to turn them into organized revision material. Manually preparing summaries, practice questions, definitions, and a study plan takes time and makes it harder to identify what to review first. EduGenius.AI helps students turn their own course material into a structured study pack and ask follow-up questions grounded in uploaded documents.
+
+### Build
+
+Students can upload a lecture PDF or paste syllabus content. EduGenius.AI generates concise summary notes, 20 practice MCQs with answers and explanations, 5 short-answer questions with model answers, a key-terms glossary, and a suggested study order. The Beginner, Intermediate, and Advanced selector supplies the chosen level to the generation workflow so the requested vocabulary and depth can change with the student’s level.
+
+### Use
+
+The current implementation uses **Next.js, React, and TypeScript** for the web app; **FastAPI and Python** for the API; **Supabase** for authentication, storage, and PostgreSQL; and **Gemini, Groq, and OpenRouter** as the standard text-generation provider order. Gemini also generates embeddings for document retrieval. LangGraph coordinates study-pack agents, and `pypdf` extracts text from PDFs.
+
+The project currently uses this stack rather than Claude API or Streamlit. The stack description here reflects the code in this repository.
+
+### Expected output
+
+- A complete study pack with the sections listed above.
+- A formatted PDF export of the complete study pack.
+- A separate MCQ CSV export for flashcard and revision workflows.
+- PDF ingestion for documents up to 15 pages (and up to 20 MB).
+
 ## What the project does
 
 - Accepts PDF study materials and extracts, cleans, chunks, and indexes their text.

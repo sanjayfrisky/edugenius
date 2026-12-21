@@ -14,6 +14,40 @@ class RAGChainError(RuntimeError):
     """Raised when a grounded response cannot be produced."""
 
 
+def _prepare_sources(
+    authenticated_user: Any,
+    chunks: list[RetrievedChunk],
+    document_lookup_fn: Callable[..., dict[str, Any] | None] | None = None,
+) -> tuple[list[tuple[str, str]], list[dict[str, Any]]]:
+    """Build labeled context rows and citation metadata for retrieved chunks."""
+    names: dict[str, str] = {}
+    labeled: list[tuple[str, str]] = []
+    sources: list[dict[str, Any]] = []
+    for index, chunk in enumerate(chunks, start=1):
+        if chunk.document_id not in names:
+            name = (
+                chunk.metadata.get("document_name")
+                or chunk.metadata.get("file_name")
+                or chunk.metadata.get("title")
+            )
+            if not name:
+                if document_lookup_fn is None:
+                    from backend.db.crud import fetch_study_document
+
+                    document_lookup_fn = fetch_study_document
+                row = document_lookup_fn(authenticated_user, chunk.document_id)
+                name = (row or {}).get("title") or (row or {}).get("file_name") or chunk.document_id
+            names[chunk.document_id] = str(name)
+        page_label = str(chunk.page_number) if chunk.page_number else "unknown"
+        labeled.append((f"[S{index}] {names[chunk.document_id]} — page {page_label}", chunk.content))
+        sources.append({
+            "source_id": f"S{index}", "chunk_id": chunk.chunk_id,
+            "document_id": chunk.document_id, "document_name": names[chunk.document_id],
+            "page_number": chunk.page_number, "similarity": chunk.similarity,
+        })
+    return labeled, sources
+
+
 def answer_with_rag(
     authenticated_user: Any,
     question: str,
@@ -61,37 +95,7 @@ def answer_with_rag(
                 "retrieved_chunks": [],
             }
 
-        names: dict[str, str] = {}
-        labeled: list[tuple[str, str]] = []
-        source_rows: list[dict[str, Any]] = []
-        for number, chunk in enumerate(chunks, start=1):
-            if chunk.document_id not in names:
-                name = (
-                    chunk.metadata.get("document_name")
-                    or chunk.metadata.get("file_name")
-                    or chunk.metadata.get("title")
-                )
-                if not name:
-                    if document_lookup_fn is None:
-                        from backend.db.crud import fetch_study_document
-
-                        document_lookup_fn = fetch_study_document
-                    doc_row = document_lookup_fn(authenticated_user, chunk.document_id)
-                    name = (doc_row or {}).get("title") or (doc_row or {}).get("file_name") or chunk.document_id
-                names[chunk.document_id] = str(name)
-            label = f"[S{number}] {names[chunk.document_id]} — page {chunk.page_number or 'unknown'}"
-            labeled.append((label, chunk.content))
-            source_rows.append(
-                {
-                    "source_id": f"S{number}",
-                    "chunk_id": chunk.chunk_id,
-                    "document_id": chunk.document_id,
-                    "document_name": names[chunk.document_id],
-                    "page_number": chunk.page_number,
-                    "similarity": chunk.similarity,
-                }
-            )
-
+        labeled, source_rows = _prepare_sources(authenticated_user, chunks, document_lookup_fn)
         context, used_count = build_context(labeled, max_chars=max_context_chars)
         if used_count == 0:
             span.set_outputs({"used_chunks": 0, "provider": "retrieval"})
@@ -171,33 +175,7 @@ def stream_answer_with_rag(
     if stage_callback:
         stage_callback("context_preparation")
 
-    names: dict[str, str] = {}
-    labeled: list[tuple[str, str]] = []
-    sources: list[dict[str, Any]] = []
-    for index, chunk in enumerate(chunks, start=1):
-        if chunk.document_id not in names:
-            name = (
-                chunk.metadata.get("document_name")
-                or chunk.metadata.get("file_name")
-                or chunk.metadata.get("title")
-            )
-            if not name:
-                from backend.db.crud import fetch_study_document
-
-                row = fetch_study_document(authenticated_user, chunk.document_id)
-                name = (row or {}).get("title") or (row or {}).get("file_name") or chunk.document_id
-            names[chunk.document_id] = str(name)
-        page_label = str(chunk.page_number) if chunk.page_number else "unknown"
-        labeled.append((f"[S{index}] {names[chunk.document_id]} — page {page_label}", chunk.content))
-        sources.append({
-            "source_id": f"S{index}",
-            "chunk_id": chunk.chunk_id,
-            "document_id": chunk.document_id,
-            "document_name": names[chunk.document_id],
-            "page_number": chunk.page_number,
-            "similarity": chunk.similarity,
-        })
-
+    labeled, sources = _prepare_sources(authenticated_user, chunks)
     context, used_count = build_context(labeled, max_chars=max_context_chars)
     if used_count == 0:
         yield {"type": "sources", "sources": []}

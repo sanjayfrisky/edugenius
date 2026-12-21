@@ -2,15 +2,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { BookOpen, ClipboardCheck, LayoutGrid, Sparkles } from "lucide-react";
 import ChatView from "@/components/ChatView";
-import DashboardOverview from "@/components/DashboardOverview";
-import InputSection from "@/components/InputSection";
 import PluginsView from "@/components/PluginsView";
-import QuizView from "@/components/QuizView";
+import DashboardWorkspace from "@/components/DashboardWorkspace";
 import ResponsiveLayout from "@/components/ResponsiveLayout";
 import SettingsView from "@/components/SettingsView";
-import StudyMaterialsView from "@/components/StudyMaterialsView";
+import useDashboardStudyData from "@/hooks/useDashboardStudyData";
 import { TopNavSection } from "@/components/TopNav";
 import {
   checkBackendHealth,
@@ -43,8 +40,6 @@ import {
   DifficultyLevel,
   HealthResponse,
   IngestionJobStatus,
-  QuizAttemptRecord,
-  SavedStudySession,
   StudyPack,
   StudyDocumentOption,
 } from "@/types/study-pack";
@@ -69,9 +64,6 @@ function deriveConversationTitle(text: string): string {
 
 export default function DashboardClient({ user }: DashboardClientProps) {
   const router = useRouter();
-  const studyStorageKey = `edugenius_sessions_v1_${user.id}`;
-  const practicedStorageKey = `edugenius_practiced_v1_${user.id}`;
-  const quizHistoryStorageKey = `edugenius_quiz_history_v1_${user.id}`;
   const activeConversationStorageKey = `edugenius_active_conversation_v1_${user.id}`;
 
   // Navigation & layout state
@@ -82,11 +74,16 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
-  // Study packs state (existing EduGenius features)
-  const [sessions, setSessions] = useState<SavedStudySession[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
-  const [questionsPracticed, setQuestionsPracticed] = useState(0);
-  const [quizHistory, setQuizHistory] = useState<QuizAttemptRecord[]>([]);
+  const {
+    sessions,
+    activeSession,
+    setActiveSessionId,
+    questionsPracticed,
+    quizHistory,
+    saveStudyPack,
+    recordQuiz,
+    clearStudyData,
+  } = useDashboardStudyData(user.id);
 
   // Chat conversations state
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -151,51 +148,6 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       active = false;
     };
   }, []);
-
-  // Load saved study packs from localStorage
-  useEffect(() => {
-    let active = true;
-    Promise.resolve().then(() => {
-      if (!active) return;
-      try {
-        const raw = localStorage.getItem(studyStorageKey);
-        if (raw) {
-          const parsed: SavedStudySession[] = JSON.parse(raw);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setSessions(parsed);
-            setActiveSessionId(parsed[0].id);
-          }
-        }
-        const rawPracticed = localStorage.getItem(practicedStorageKey);
-        if (rawPracticed) {
-          const parsedCount = Number(rawPracticed);
-          if (!Number.isNaN(parsedCount) && parsedCount >= 0) {
-            setQuestionsPracticed(parsedCount);
-          }
-        }
-        const rawQuizHistory = localStorage.getItem(quizHistoryStorageKey);
-        if (rawQuizHistory) {
-          const parsedHistory: QuizAttemptRecord[] = JSON.parse(rawQuizHistory);
-          if (Array.isArray(parsedHistory)) {
-            setQuizHistory(parsedHistory);
-          }
-        }
-      } catch {
-        // Ignore malformed local storage
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, [studyStorageKey, practicedStorageKey, quizHistoryStorageKey]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(studyStorageKey, JSON.stringify(sessions));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [sessions, studyStorageKey]);
 
   // Load conversations from Supabase (with localStorage fallback)
   useEffect(() => {
@@ -316,9 +268,6 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       setIsLoggingOut(false);
     }
   };
-
-  const activeSession =
-    sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
 
   const activeConversation =
     conversations.find((c) => c.id === activeConversationId) ?? null;
@@ -678,18 +627,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
     title: string,
     agentProviders?: AgentProviders
   ) => {
-    const newSession: SavedStudySession = {
-      id: `${Date.now()}`,
-      title,
-      difficulty: packDifficulty,
-      provider,
-      agentProviders,
-      createdAt: new Date().toISOString(),
-      studyPack,
-    };
-
-    setSessions((prev) => [newSession, ...prev]);
-    setActiveSessionId(newSession.id);
+    saveStudyPack(studyPack, provider, packDifficulty, title, agentProviders);
     setActiveSection("dashboard");
     setDashboardTab("materials");
   };
@@ -728,59 +666,6 @@ export default function DashboardClient({ user }: DashboardClientProps) {
   const openDashboardTab = (tab: DashboardSubTab) => {
     setDashboardTab(tab);
     setActiveSection("dashboard");
-  };
-
-  const handleQuizSubmitted = (summary: {
-    answeredCount: number;
-    score: number;
-    total: number;
-    percentage: number;
-    weakTopics: string[];
-    strongTopics: string[];
-  }) => {
-    setQuestionsPracticed((prev) => {
-      const next = prev + summary.answeredCount;
-      try {
-        localStorage.setItem(practicedStorageKey, String(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
-    const record: QuizAttemptRecord = {
-      id: generateUuid(),
-      title: activeSession?.title || "Study Guide Quiz",
-      score: summary.score,
-      total: summary.total,
-      percentage: summary.percentage,
-      difficulty: activeSession?.difficulty,
-      weakTopics: summary.weakTopics,
-      strongTopics: summary.strongTopics,
-      submittedAt: new Date().toISOString(),
-    };
-    setQuizHistory((prev) => {
-      const next = [record, ...prev].slice(0, 20);
-      try {
-        localStorage.setItem(quizHistoryStorageKey, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
-  };
-
-  const handleClearLocalData = () => {
-    setSessions([]);
-    setActiveSessionId(null);
-    setQuestionsPracticed(0);
-    setQuizHistory([]);
-    try {
-      localStorage.removeItem(studyStorageKey);
-      localStorage.removeItem(practicedStorageKey);
-      localStorage.removeItem(quizHistoryStorageKey);
-    } catch {
-      // Ignore storage errors
-    }
   };
 
   return (
@@ -838,109 +723,25 @@ export default function DashboardClient({ user }: DashboardClientProps) {
       )}
 
       {activeSection === "dashboard" && (
-        <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8">
-          <header className="saas-card p-6">
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-              <div>
-                <div className="inline-flex items-center gap-2 rounded-full bg-success-soft px-3 py-1 text-xs font-semibold text-success-ink">
-                  <Sparkles className="h-3.5 w-3.5" />
-                  Study Guide Studio
-                </div>
-                <h1 className="mt-2 text-2xl font-bold tracking-tight text-ink">
-                  Welcome back, {user.fullName}
-                </h1>
-              </div>
-
-              {/* Dashboard Sub-navigation */}
-              <div className="flex flex-wrap gap-1.5 rounded-xl bg-secondary p-1">
-                {(
-                  [
-                    {
-                      id: "overview",
-                      label: "Overview",
-                      icon: LayoutGrid,
-                    },
-                    {
-                      id: "generate",
-                      label: "Generate Study Guide",
-                      icon: Sparkles,
-                    },
-                    {
-                      id: "materials",
-                      label: "My Study Materials",
-                      icon: BookOpen,
-                    },
-                    {
-                      id: "quiz",
-                      label: "Quiz (20 MCQs)",
-                      icon: ClipboardCheck,
-                    },
-                  ] as const
-                ).map((tab) => {
-                  const Icon = tab.icon;
-                  const isActive = dashboardTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setDashboardTab(tab.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                        isActive
-                          ? "bg-card text-accent-ink shadow-xs"
-                          : "text-muted hover:text-ink"
-                      }`}
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </header>
-
-          {dashboardTab === "overview" && (
-            <DashboardOverview
-              userName={user.fullName}
-              sessions={sessions}
-              studyDocuments={visibleStudyDocuments}
-              conversations={conversations}
-              questionsPracticed={questionsPracticed}
-              quizHistory={quizHistory}
-              onSelectTab={setDashboardTab}
-              onSelectSession={setActiveSessionId}
-              onOpenConversation={(convId) => {
-                handleSelectConversation(convId);
-                setActiveSection("chat");
-              }}
-              onUploadLecturePdf={() => setActiveSection("chat")}
-            />
-          )}
-
-          {dashboardTab === "generate" && (
-            <InputSection onStudyPackGenerated={handleStudyPackGenerated} />
-          )}
-
-          {dashboardTab === "materials" && (
-            <StudyMaterialsView
-              sessions={sessions}
-              activeSession={activeSession}
-              onSelectSession={setActiveSessionId}
-              onStartQuiz={() => setDashboardTab("quiz")}
-              onGoToGenerate={() => setDashboardTab("generate")}
-            />
-          )}
-
-          {dashboardTab === "quiz" && (
-            <QuizView
-              key={activeSession?.id ?? "empty"}
-              mcqs={activeSession?.studyPack.mcqs ?? []}
-              title={activeSession?.title}
-              onGoToGenerate={() => setDashboardTab("generate")}
-              onQuizSubmitted={handleQuizSubmitted}
-            />
-          )}
-        </div>
+        <DashboardWorkspace
+          userName={user.fullName}
+          tab={dashboardTab}
+          onChangeTab={setDashboardTab}
+          sessions={sessions}
+          activeSession={activeSession}
+          questionsPracticed={questionsPracticed}
+          quizHistory={quizHistory}
+          conversations={conversations}
+          studyDocuments={visibleStudyDocuments}
+          onSelectSession={setActiveSessionId}
+          onOpenConversation={(id) => {
+            handleSelectConversation(id);
+            setActiveSection("chat");
+          }}
+          onUploadPdf={() => setActiveSection("chat")}
+          onStudyPackGenerated={handleStudyPackGenerated}
+          onQuizSubmitted={recordQuiz}
+        />
       )}
 
       {activeSection === "plugins" && <PluginsView />}
@@ -962,7 +763,7 @@ export default function DashboardClient({ user }: DashboardClientProps) {
             onRefreshHealth={refreshHealth}
             user={user}
             conversations={conversations}
-            onClearLocalData={handleClearLocalData}
+            onClearLocalData={clearStudyData}
             onOpenPlugins={() => setActiveSection("plugins")}
             onLogout={handleLogout}
             isLoggingOut={isLoggingOut}

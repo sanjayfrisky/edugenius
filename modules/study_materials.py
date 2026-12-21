@@ -5,6 +5,25 @@ import re
 from modules.ai_generator import generate_ai_response
 
 
+def _parse_study_pack(result, provider):
+    """Parse the model response and enforce the legacy study-pack shape."""
+    try:
+        cleaned = re.sub(
+            r"^\s*```(?:json)?\s*|\s*```\s*$", "", result.strip(), flags=re.IGNORECASE
+        )
+        study_pack = json.loads(cleaned)
+        for key in ("summary", "mcqs", "short_questions", "glossary", "study_order"):
+            if key not in study_pack:
+                raise ValueError(f"Missing section: {key}")
+        if len(study_pack["mcqs"]) != 20:
+            raise ValueError("The AI did not generate exactly 20 MCQs.")
+        if len(study_pack["short_questions"]) != 5:
+            raise ValueError("The AI did not generate exactly 5 short-answer questions.")
+        return study_pack, None, provider
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        return None, f"Could not process the generated study pack: {exc}", provider
+
+
 def generate_study_pack(lecture_text, difficulty="Beginner"):
     """
     Generate a complete study pack from lecture or syllabus content.
@@ -88,38 +107,4 @@ LECTURE CONTENT:
     if error:
         return None, error, provider
 
-    try:
-        # Remove Markdown fences if the model includes them.
-        cleaned = re.sub(
-            r"^\s*```(?:json)?\s*|\s*```\s*$",
-            "",
-            result.strip(),
-            flags=re.IGNORECASE
-        )
-
-        study_pack = json.loads(cleaned)
-
-        required_keys = [
-            "summary",
-            "mcqs",
-            "short_questions",
-            "glossary",
-            "study_order"
-        ]
-
-        for key in required_keys:
-            if key not in study_pack:
-                raise ValueError(f"Missing section: {key}")
-
-        if len(study_pack["mcqs"]) != 20:
-            raise ValueError("The AI did not generate exactly 20 MCQs.")
-
-        if len(study_pack["short_questions"]) != 5:
-            raise ValueError(
-                "The AI did not generate exactly 5 short-answer questions."
-            )
-
-        return study_pack, None, provider
-
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        return None, f"Could not process the generated study pack: {exc}", provider
+    return _parse_study_pack(result, provider)

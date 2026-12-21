@@ -46,6 +46,45 @@ class ProviderReliabilityTests(unittest.TestCase):
             result = self.run_with([self.provider(name, lambda *_: "mocked answer")])
             self.assertEqual(result, ("mocked answer", None, name))
 
+    def test_groq_stream_success_emits_provider_delta_and_done(self):
+        groq = self.provider("Groq", lambda *_: None)
+
+        def stream(*_args):
+            provider_impl._capture_finish_reason("stop")
+            yield "Grounded answer."
+
+        groq["stream"] = stream
+        with patch.object(ai, "_PROVIDERS", (groq,)), \
+             patch.object(ai, "_attempt_count", return_value=1), \
+             patch.dict("os.environ", {"AI_PROVIDER_ORDER": "Groq", "GROQ_KEY": "mock-key"}, clear=False):
+            events = list(ai.generate_ai_response_stream("question", max_tokens=1500))
+
+        self.assertEqual(events, [
+            {"type": "provider", "provider": "Groq"},
+            {"type": "delta", "content": "Grounded answer."},
+            {"type": "done"},
+        ])
+
+    def test_stream_provider_failure_before_output_returns_safe_error(self):
+        groq = self.provider("Groq", lambda *_: None)
+
+        def unavailable(*_args):
+            error = RuntimeError("upstream unavailable")
+            error.status_code = 503
+            raise error
+            yield "unreachable"
+
+        groq["stream"] = unavailable
+        with patch.object(ai, "_PROVIDERS", (groq,)), \
+             patch.object(ai, "_attempt_count", return_value=1), \
+             patch.dict("os.environ", {"AI_PROVIDER_ORDER": "Groq", "GROQ_KEY": "mock-key"}, clear=False):
+            events = list(ai.generate_ai_response_stream("question", max_tokens=1500))
+
+        self.assertEqual(events[-1], {
+            "type": "error",
+            "error": "All configured AI providers failed before response streaming began.",
+        })
+
     def test_429_falls_back_without_retrying_primary(self):
         calls = []
         def limited(*_):

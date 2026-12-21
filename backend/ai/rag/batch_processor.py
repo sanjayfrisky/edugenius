@@ -18,6 +18,83 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _embed_batch(
+    batch: list[DocumentChunk], document_id: str, authenticated_user: Any,
+    job_id: str, batch_metrics: dict[str, int], embed_fn: Callable[..., list[float]],
+    embed_batch_fn: Callable[..., list[list[float]]] | None, update_fn: Callable[..., Any],
+) -> list[list[float]]:
+    """Generate and validate vectors for one pending chunk batch."""
+    with ingestion_stage(
+        authenticated_user, job_id, document_id, "embedding_generation",
+        finalize_job_on_failure=False, update_fn=update_fn,
+    ):
+        with measure_stage(
+            "embedding_generation", provider="Gemini", model=EMBEDDING_MODEL, metrics=batch_metrics,
+        ):
+            contents = [chunk.content for chunk in batch]
+            if embed_batch_fn is not None:
+                vectors = embed_batch_fn(
+                    contents, task_type="RETRIEVAL_DOCUMENT", document_id=document_id,
+                )
+            elif embed_fn is embed_text:
+                vectors = embed_texts(
+                    contents, task_type="RETRIEVAL_DOCUMENT", document_id=document_id,
+                )
+            else:
+                vectors = [embed_fn(text, task_type="RETRIEVAL_DOCUMENT") for text in contents]
+    if len(vectors) != len(batch) or any(len(vector) != 768 for vector in vectors):
+        raise ValueError("Embedding response count or vector dimensions are invalid.")
+    return vectors
+
+
+def _store_batch(
+    batch: list[DocumentChunk], vectors: list[list[float]], document_id: str,
+    authenticated_user: Any, job_id: str, batch_metrics: dict[str, int], attempt: int,
+    insert_fn: Callable[..., list[dict[str, Any]]], update_fn: Callable[..., Any],
+) -> None:
+    records = [
+        {**chunk.model_dump(), "embedding": vector, "embedding_model": EMBEDDING_MODEL}
+        for chunk, vector in zip(batch, vectors)
+    ]
+    metrics = {**batch_metrics, "requested_vector_count": len(records)}
+    with ingestion_stage(
+        authenticated_user, job_id, document_id, "vector_insertion",
+        finalize_job_on_failure=False, update_fn=update_fn,
+    ):
+        with measure_stage("supabase_vector_insertion", metrics=metrics, retry_count=attempt):
+            inserted = insert_fn(authenticated_user, records)
+            if isinstance(inserted, (list, tuple)):
+                metrics["vector_count"] = len(inserted)
+
+
+def _process_batch_attempts(
+    batch: list[DocumentChunk], document_id: str, authenticated_user: Any, job_id: str,
+    batch_metrics: dict[str, int], max_retries: int,
+    embed_fn: Callable[..., list[float]], embed_batch_fn: Callable[..., list[list[float]]] | None,
+    insert_fn: Callable[..., list[dict[str, Any]]], update_fn: Callable[..., Any],
+) -> tuple[Exception | None, str]:
+    """Retry embedding and persistence as one idempotent batch operation."""
+    vectors: list[list[float]] | None = None
+    failure_stage = "embedding_generation"
+    last_error: Exception | None = None
+    for attempt in range(max_retries):
+        try:
+            if vectors is None:
+                vectors = _embed_batch(
+                    batch, document_id, authenticated_user, job_id, batch_metrics,
+                    embed_fn, embed_batch_fn, update_fn,
+                )
+            failure_stage = "vector_insertion"
+            _store_batch(
+                batch, vectors, document_id, authenticated_user, job_id,
+                batch_metrics, attempt, insert_fn, update_fn,
+            )
+            return None, failure_stage
+        except Exception as exc:
+            last_error = exc
+    return last_error, failure_stage
+
+
 def process_chunk_batches(
     authenticated_user: Any,
     job_id: str,
@@ -72,85 +149,27 @@ def process_chunk_batches(
     for batch_index, offset in enumerate(range(0, len(pending), batch_size), start=1):
         batch = pending[offset : offset + batch_size]
         batch_metrics = {"batch_index": batch_index, "batch_count": batch_count, "batch_size": len(batch)}
-        error_message = None
-        failure_stage = "embedding_generation"
-        last_error: Exception | None = None
-        vectors: list[list[float]] | None = None
-        for attempt in range(max_retries):
-            try:
-                if vectors is None:
-                    failure_stage = "embedding_generation"
-                    with ingestion_stage(
-                        authenticated_user, job_id, document_id, failure_stage,
-                        finalize_job_on_failure=False,
-                        update_fn=update_fn,
-                    ):
-                        with measure_stage(
-                            "embedding_generation", provider="Gemini", model=EMBEDDING_MODEL,
-                            metrics=batch_metrics,
-                        ):
-                            if embed_batch_fn is not None:
-                                vectors = embed_batch_fn(
-                                    [chunk.content for chunk in batch],
-                                    task_type="RETRIEVAL_DOCUMENT",
-                                    document_id=document_id,
-                                )
-                            elif embed_fn is embed_text:
-                                vectors = embed_texts(
-                                    [chunk.content for chunk in batch],
-                                    task_type="RETRIEVAL_DOCUMENT",
-                                    document_id=document_id,
-                                )
-                            else:
-                                vectors = [
-                                    embed_fn(chunk.content, task_type="RETRIEVAL_DOCUMENT")
-                                    for chunk in batch
-                                ]
-                        if len(vectors) != len(batch) or any(len(vector) != 768 for vector in vectors):
-                            raise ValueError("Embedding response count or vector dimensions are invalid.")
-                records = [
-                    {
-                        **chunk.model_dump(),
-                        "embedding": vector,
-                        "embedding_model": EMBEDDING_MODEL,
-                    }
-                    for chunk, vector in zip(batch, vectors)
-                ]
-                storage_metrics = {**batch_metrics, "requested_vector_count": len(records)}
-                failure_stage = "vector_insertion"
-                with ingestion_stage(
-                    authenticated_user, job_id, document_id, failure_stage,
-                    finalize_job_on_failure=False,
-                    update_fn=update_fn,
-                ):
-                    with measure_stage("supabase_vector_insertion", metrics=storage_metrics, retry_count=attempt):
-                        inserted_records = insert_fn(authenticated_user, records)
-                        if isinstance(inserted_records, (list, tuple)):
-                            storage_metrics["vector_count"] = len(inserted_records)
-                processed += len(batch)
-                update_fn(
-                    authenticated_user,
-                    job_id=job_id,
-                    updates={"processed_chunks": processed, "failed_chunks": failed},
-                )
-                error_message = None
-                break
-            except Exception as exc:
-                error_message = "A chunk batch failed during embedding or storage."
-                last_error = exc
-                if attempt + 1 < max_retries:
-                    continue
-        if error_message:
+        last_error, failure_stage = _process_batch_attempts(
+            batch, document_id, authenticated_user, job_id, batch_metrics, max_retries,
+            embed_fn, embed_batch_fn, insert_fn, update_fn,
+        )
+        if last_error is None:
+            processed += len(batch)
+            update_fn(
+                authenticated_user,
+                job_id=job_id,
+                updates={"processed_chunks": processed, "failed_chunks": failed},
+            )
+        else:
             failed += len(batch)
-            if last_error is not None:
-                record_ingestion_failure(
-                    authenticated_user,
-                    job_id,
-                    document_id,
-                    failure_stage,
-                    last_error,
-                    update_fn=update_fn,
-                )
+            record_ingestion_failure(
+                authenticated_user,
+                job_id,
+                document_id,
+                failure_stage,
+                last_error,
+                update_fn=update_fn,
+            )
             update_fn(
                 authenticated_user,
                 job_id=job_id,

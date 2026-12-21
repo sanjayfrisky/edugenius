@@ -139,6 +139,84 @@ def _cache_put(key: tuple[str, str, str], vector: list[float]) -> None:
             _EMBEDDING_CACHE.popitem(last=False)
 
 
+def _prepare_embedding_inputs(
+    texts: Sequence[str], task_type: str
+) -> tuple[list[list[float] | None], list[str], list[tuple[str, str, str]], dict[tuple[str, str, str], list[int]], int]:
+    """Normalize input and split cached, duplicate, and uncached entries."""
+    normalized: list[str] = []
+    keys: list[tuple[str, str, str]] = []
+    for text in texts:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("text must contain non-whitespace characters")
+        cleaned = text.strip()
+        normalized.append(cleaned)
+        keys.append((_content_hash(cleaned), EMBEDDING_MODEL, task_type))
+
+    results: list[list[float] | None] = [None] * len(normalized)
+    indices: dict[tuple[str, str, str], list[int]] = {}
+    uncached: list[str] = []
+    uncached_keys: list[tuple[str, str, str]] = []
+    cache_hits = 0
+    for idx, (cleaned, key) in enumerate(zip(normalized, keys)):
+        cached = _cache_get(key)
+        if cached is not None:
+            results[idx] = cached
+            cache_hits += 1
+        elif key not in indices:
+            indices[key] = [idx]
+            uncached.append(cleaned)
+            uncached_keys.append(key)
+        else:
+            indices[key].append(idx)
+            cache_hits += 1
+    if cache_hits:
+        with _METRICS_LOCK:
+            _EMBEDDING_METRICS["cache_hits"] += cache_hits
+    return results, uncached, uncached_keys, indices, cache_hits
+
+
+def _request_embeddings(
+    client: Any, contents: str | list[str], task_type: str, *,
+    cache_hits: int, estimated_tokens: int, retry_count: int,
+) -> Any:
+    """Make one instrumented Gemini embedding request."""
+    metrics = {"batch_size": len(contents) if isinstance(contents, list) else 1, "cache_hits": cache_hits}
+    with measure_stage(
+        "embedding_api_request", provider="Gemini", model=EMBEDDING_MODEL,
+        estimated_input_tokens=estimated_tokens, retry_count=retry_count, metrics=metrics
+    ) as stage:
+        try:
+            return client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=contents,
+                config=types.EmbedContentConfig(
+                    task_type=task_type, output_dimensionality=EMBEDDING_DIMENSIONS
+                ),
+            )
+        except Exception as exc:
+            category, _, _ = _classify_embedding_error(exc)
+            metrics["rate_limit_event"] = category in {"rate_limit", "daily_quota"}
+            stage.fail("RateLimit" if metrics["rate_limit_event"] else type(exc).__name__)
+            raise
+
+
+def _fill_embedding_results(
+    response: Any,
+    uncached: list[str],
+    keys: list[tuple[str, str, str]],
+    indices: dict[tuple[str, str, str], list[int]],
+    results: list[list[float] | None],
+) -> None:
+    embeddings = getattr(response, "embeddings", None)
+    if not embeddings or len(embeddings) != len(uncached):
+        raise EmbeddingGenerationError("Gemini returned an unexpected number of embeddings.")
+    for key, item in zip(keys, embeddings):
+        vector = _validate_embedding(getattr(item, "values", None))
+        _cache_put(key, vector)
+        for target_idx in indices[key]:
+            results[target_idx] = list(vector)
+
+
 def embed_text(
     text: str,
     *,
@@ -180,38 +258,7 @@ def embed_texts(
     if not texts:
         return []
 
-    normalized_texts: list[str] = []
-    cache_keys: list[tuple[str, str, str]] = []
-    for text in texts:
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("text must contain non-whitespace characters")
-        cleaned = text.strip()
-        normalized_texts.append(cleaned)
-        cache_keys.append((_content_hash(cleaned), EMBEDDING_MODEL, task_type))
-
-    results: list[list[float] | None] = [None] * len(normalized_texts)
-    uncached_indices: dict[tuple[str, str, str], list[int]] = {}
-    uncached_texts: list[str] = []
-    uncached_keys: list[tuple[str, str, str]] = []
-    cache_hits = 0
-
-    for idx, (cleaned, key) in enumerate(zip(normalized_texts, cache_keys)):
-        cached = _cache_get(key)
-        if cached is not None:
-            results[idx] = cached
-            cache_hits += 1
-            continue
-        if key not in uncached_indices:
-            uncached_indices[key] = [idx]
-            uncached_texts.append(cleaned)
-            uncached_keys.append(key)
-        else:
-            uncached_indices[key].append(idx)
-            cache_hits += 1
-
-    if cache_hits:
-        with _METRICS_LOCK:
-            _EMBEDDING_METRICS["cache_hits"] += cache_hits
+    results, uncached_texts, uncached_keys, uncached_indices, cache_hits = _prepare_embedding_inputs(texts, task_type)
 
     if not uncached_texts:
         return [vec for vec in results if vec is not None]
@@ -226,37 +273,11 @@ def embed_texts(
     for attempt in range(max_retries):
         try:
             with _EMBEDDING_LOCK:
-                embedding_metrics = {"batch_size": len(uncached_texts), "cache_hits": cache_hits}
-                with measure_stage(
-                    "embedding_api_request",
-                    provider="Gemini",
-                    model=EMBEDDING_MODEL,
-                    estimated_input_tokens=est_tokens,
-                    retry_count=attempt,
-                    metrics=embedding_metrics,
-                ) as embedding_stage:
-                    try:
-                        response = resolved_client.models.embed_content(
-                            model=EMBEDDING_MODEL,
-                            contents=contents_arg,
-                            config=types.EmbedContentConfig(
-                                task_type=task_type,
-                                output_dimensionality=EMBEDDING_DIMENSIONS,
-                            ),
-                        )
-                    except Exception as exc:
-                        category, _, _ = _classify_embedding_error(exc)
-                        embedding_metrics["rate_limit_event"] = category in {"rate_limit", "daily_quota"}
-                        embedding_stage.fail("RateLimit" if embedding_metrics["rate_limit_event"] else type(exc).__name__)
-                        raise
-            embeddings = getattr(response, "embeddings", None)
-            if not embeddings or len(embeddings) != len(uncached_texts):
-                raise EmbeddingGenerationError("Gemini returned an unexpected number of embeddings.")
-            vectors = [_validate_embedding(getattr(item, "values", None)) for item in embeddings]
-            for key, vector in zip(uncached_keys, vectors):
-                _cache_put(key, vector)
-                for target_idx in uncached_indices[key]:
-                    results[target_idx] = list(vector)
+                response = _request_embeddings(
+                    resolved_client, contents_arg, task_type, cache_hits=cache_hits,
+                    estimated_tokens=est_tokens, retry_count=attempt,
+                )
+            _fill_embedding_results(response, uncached_texts, uncached_keys, uncached_indices, results)
 
             with _METRICS_LOCK:
                 _EMBEDDING_METRICS["requests"] += 1

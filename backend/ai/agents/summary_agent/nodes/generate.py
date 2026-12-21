@@ -131,6 +131,49 @@ def _forward_chunk_events(callback, events, chunk: SummaryChunk, total_chunks: i
     return True
 
 
+def _log_chunk_generation_failure(
+    chunk: SummaryChunk, total_chunks: int, document_id: str | None,
+    provider: str | None, metrics: dict[str, Any], prompt: str,
+    duration_ms: float, retries: int, category: str,
+) -> None:
+    """Record one failed summary chunk attempt without response contents."""
+    actual_input_tokens = metrics.get("input_tokens")
+    log_stage(
+        "summary_chunk_generation", duration_ms, success=False, provider=provider,
+        agent_name="summary", document_id=document_id, chunk_index=chunk.number,
+        chunk_count=total_chunks, input_tokens=actual_input_tokens,
+        estimated_input_tokens=None if actual_input_tokens else estimate_tokens(prompt),
+        output_tokens=metrics.get("output_tokens"), retry_count=retries,
+        finish_reason=metrics.get("finish_reason"), failure_category=category,
+    )
+
+
+def _parse_summary_chunk(
+    response: str, chunk: SummaryChunk, total_chunks: int, document_id: str | None,
+) -> tuple[dict[str, Any] | None, str | None, float]:
+    """Parse and validate one chunk response, recording its parse timing."""
+    from backend.ai.agents.summary_agent.nodes.validate import _validate_summary_payload
+    from backend.utils import parse_json_response
+
+    started = time.perf_counter()
+    try:
+        summary = _validate_summary_payload(parse_json_response(response))
+    except (ValueError, TypeError) as exc:
+        log_stage(
+            "summary_response_parsing", (time.perf_counter() - started) * 1000,
+            success=False, agent_name="summary", document_id=document_id,
+            chunk_index=chunk.number, chunk_count=total_chunks,
+            failure_category="invalid_json",
+        )
+        return None, f"Invalid chunk JSON/schema: {exc}", time.perf_counter() - started
+    duration = time.perf_counter() - started
+    log_stage(
+        "summary_response_parsing", duration * 1000, agent_name="summary",
+        document_id=document_id, chunk_index=chunk.number, chunk_count=total_chunks,
+    )
+    return summary, None, duration
+
+
 def _generate_one_chunk(
     chunk: SummaryChunk,
     total_chunks: int,
@@ -139,9 +182,6 @@ def _generate_one_chunk(
     document_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None, int, dict[str, Any]]:
     """Generate, strictly validate, and if needed retry only this chunk once."""
-    from backend.ai.agents.summary_agent.nodes.validate import _validate_summary_payload
-    from backend.utils import parse_json_response
-
     first_prompt = _chunk_prompt(level, chunk, total_chunks)
     prompt = first_prompt
     output_limit = _chunk_output_limit(chunk)
@@ -172,13 +212,9 @@ def _generate_one_chunk(
         if error or not response:
             last_error = error or "Provider returned an empty chunk response."
             if attempt + 1 >= SUMMARY_CHUNK_MAX_ATTEMPTS or not _retryable_chunk_error(last_error):
-                log_stage(
-                    "summary_chunk_generation", duration_ms, success=False, provider=provider,
-                    agent_name="summary", document_id=document_id, chunk_index=chunk.number,
-                    chunk_count=total_chunks, input_tokens=metrics.get("input_tokens"),
-                    estimated_input_tokens=None if actual_input_tokens else estimate_tokens(prompt),
-                    output_tokens=metrics.get("output_tokens"), retry_count=retries,
-                    finish_reason=metrics.get("finish_reason"), failure_category="provider_error",
+                _log_chunk_generation_failure(
+                    chunk, total_chunks, document_id, provider, metrics,
+                    prompt, duration_ms, retries, "provider_error",
                 )
                 return None, last_error, provider, retries, metrics
             retries += 1
@@ -187,37 +223,21 @@ def _generate_one_chunk(
             continue
 
         prior_raw = response
-        parse_started = time.perf_counter()
-        try:
-            summary = _validate_summary_payload(parse_json_response(response))
-        except (ValueError, TypeError) as exc:
-            log_stage(
-                "summary_response_parsing", (time.perf_counter() - parse_started) * 1000,
-                success=False, agent_name="summary", document_id=document_id,
-                chunk_index=chunk.number, chunk_count=total_chunks,
-                failure_category="invalid_json",
-            )
-            last_error = f"Invalid chunk JSON/schema: {exc}"
+        summary, parse_error, _parse_duration = _parse_summary_chunk(
+            response, chunk, total_chunks, document_id,
+        )
+        if parse_error:
+            last_error = parse_error
             if attempt + 1 >= SUMMARY_CHUNK_MAX_ATTEMPTS:
-                log_stage(
-                    "summary_chunk_generation", duration_ms, success=False, provider=provider,
-                    agent_name="summary", document_id=document_id, chunk_index=chunk.number, chunk_count=total_chunks,
-                    input_tokens=metrics.get("input_tokens"),
-                    estimated_input_tokens=None if metrics.get("input_tokens") else estimate_tokens(prompt),
-                    output_tokens=metrics.get("output_tokens"), retry_count=retries,
-                    finish_reason=metrics.get("finish_reason"), failure_category="invalid_json",
+                _log_chunk_generation_failure(
+                    chunk, total_chunks, document_id, provider, metrics,
+                    prompt, duration_ms, retries, "invalid_json",
                 )
                 return None, last_error, provider, retries, metrics
             retries += 1
             output_limit = max(700, output_limit // 2)
             prompt = _repair_chunk_prompt(level, chunk, total_chunks, prior_raw, last_error)
             continue
-
-        log_stage(
-            "summary_response_parsing", (time.perf_counter() - parse_started) * 1000,
-            agent_name="summary", document_id=document_id,
-            chunk_index=chunk.number, chunk_count=total_chunks,
-        )
 
         if callback and not _forward_chunk_events(callback, events, chunk, total_chunks):
             return None, "Generation was stopped.", provider, retries, metrics
@@ -239,6 +259,61 @@ def _generate_one_chunk(
         }
 
     return None, last_error or "Summary chunk generation failed.", provider, retries, metrics
+
+
+def _generate_summary_chunks(
+    chunks: list[SummaryChunk], level: str, callback, document_id: str | None,
+) -> dict[str, Any]:
+    """Generate each summary chunk, aggregate metrics, and merge validated results."""
+    total_started = time.perf_counter()
+    summaries: list[dict[str, Any]] = []
+    providers: list[str] = []
+    total_retries = total_input_tokens = 0
+    total_estimated_input_tokens = total_output_tokens = 0
+    for chunk in chunks:
+        summary, error, provider, retries, metrics = _generate_one_chunk(
+            chunk, len(chunks), level, callback, document_id
+        )
+        total_retries += retries
+        total_input_tokens += metrics.get("input_tokens") or 0
+        total_estimated_input_tokens += metrics.get("estimated_input_tokens") or (
+            estimate_tokens(chunk.text) if not metrics.get("input_tokens") else 0
+        )
+        total_output_tokens += metrics.get("output_tokens") or 0
+        if error or summary is None:
+            pages = f" (pages {chunk.pages[0]}-{chunk.pages[-1]})" if chunk.pages else ""
+            message = f"Summary Notes Agent failed on chunk {chunk.number}/{len(chunks)}{pages}: {error}"
+            logger.error("%s", message)
+            log_stage(
+                "summary_generation_total", (time.perf_counter() - total_started) * 1000,
+                success=False, agent_name="summary", chunk_index=chunk.number,
+                document_id=document_id, chunk_count=len(chunks), input_tokens=total_input_tokens,
+                estimated_input_tokens=total_estimated_input_tokens, output_tokens=total_output_tokens,
+                retry_count=total_retries, failure_category="chunk_failure",
+            )
+            return {"raw_response": None, "summary_data": None, "summary_provider": provider, "summary_error": message}
+        summaries.append(summary)
+        if provider and provider not in providers:
+            providers.append(provider)
+
+    merge_started = time.perf_counter()
+    merged = merge_summary_chunks(summaries)
+    log_stage(
+        "summary_merging", (time.perf_counter() - merge_started) * 1000,
+        agent_name="summary", document_id=document_id, chunk_count=len(chunks),
+    )
+    provider_label = " + ".join(providers) if providers else None
+    log_stage(
+        "summary_generation_total", (time.perf_counter() - total_started) * 1000,
+        success=True, provider=provider_label, agent_name="summary", document_id=document_id,
+        chunk_count=len(chunks), input_tokens=total_input_tokens,
+        estimated_input_tokens=total_estimated_input_tokens, output_tokens=total_output_tokens,
+        retry_count=total_retries,
+    )
+    return {
+        "raw_response": json.dumps(merged, ensure_ascii=False),
+        "summary_provider": provider_label, "summary_data": None, "summary_error": None,
+    }
 
 
 def generate_summary_node(state: SummaryState) -> dict[str, Any]:
@@ -273,64 +348,4 @@ def generate_summary_node(state: SummaryState) -> dict[str, Any]:
     if stream_callback:
         stream_callback({"type": "agent_start", "agent": "Summary notes", "chunk_count": len(chunks)})
 
-    total_started = time.perf_counter()
-    summaries: list[dict[str, Any]] = []
-    providers: list[str] = []
-    total_retries = 0
-    total_input_tokens = 0
-    total_estimated_input_tokens = 0
-    total_output_tokens = 0
-    for chunk in chunks:
-        summary, error, provider, retries, metrics = _generate_one_chunk(
-            chunk, len(chunks), level, stream_callback, state.get("document_id")
-        )
-        total_retries += retries
-        total_input_tokens += metrics.get("input_tokens") or 0
-        total_estimated_input_tokens += metrics.get("estimated_input_tokens") or (
-            estimate_tokens(chunk.text) if not metrics.get("input_tokens") else 0
-        )
-        total_output_tokens += metrics.get("output_tokens") or 0
-        if error or summary is None:
-            page_info = f" (pages {chunk.pages[0]}-{chunk.pages[-1]})" if chunk.pages else ""
-            message = f"Summary Notes Agent failed on chunk {chunk.number}/{len(chunks)}{page_info}: {error}"
-            logger.error("%s", message)
-            log_stage(
-                "summary_generation_total", (time.perf_counter() - total_started) * 1000,
-                success=False, agent_name="summary", chunk_index=chunk.number,
-                document_id=state.get("document_id"), chunk_count=len(chunks), input_tokens=total_input_tokens,
-                estimated_input_tokens=total_estimated_input_tokens,
-                output_tokens=total_output_tokens, retry_count=total_retries,
-                failure_category="chunk_failure",
-            )
-            return {
-                "raw_response": None,
-                "summary_data": None,
-                "summary_provider": provider,
-                "summary_error": message,
-            }
-        summaries.append(summary)
-        if provider and provider not in providers:
-            providers.append(provider)
-
-    merge_started = time.perf_counter()
-    merged = merge_summary_chunks(summaries)
-    log_stage(
-        "summary_merging", (time.perf_counter() - merge_started) * 1000,
-        agent_name="summary", document_id=state.get("document_id"),
-        chunk_count=len(chunks),
-    )
-    provider_label = " + ".join(providers) if providers else None
-    log_stage(
-        "summary_generation_total", (time.perf_counter() - total_started) * 1000,
-        success=True, provider=provider_label, agent_name="summary",
-        document_id=state.get("document_id"), chunk_count=len(chunks), input_tokens=total_input_tokens,
-        estimated_input_tokens=total_estimated_input_tokens,
-        output_tokens=total_output_tokens, retry_count=total_retries,
-    )
-
-    return {
-        "raw_response": json.dumps(merged, ensure_ascii=False),
-        "summary_provider": provider_label,
-        "summary_data": None,
-        "summary_error": None,
-    }
+    return _generate_summary_chunks(chunks, level, stream_callback, state.get("document_id"))
