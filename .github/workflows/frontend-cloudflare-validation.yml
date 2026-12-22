@@ -1,3 +1,4 @@
+
 name: Frontend Cloudflare validation
 
 on:
@@ -10,9 +11,11 @@ jobs:
   validate:
     name: Validate frontend on Linux
     runs-on: ubuntu-latest
+
     defaults:
       run:
         working-directory: frontend
+
     env:
       NEXT_PUBLIC_API_URL: ${{ vars.NEXT_PUBLIC_API_URL }}
       NEXT_PUBLIC_SUPABASE_URL: ${{ vars.NEXT_PUBLIC_SUPABASE_URL }}
