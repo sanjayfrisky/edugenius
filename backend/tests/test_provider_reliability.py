@@ -168,6 +168,41 @@ class ProviderReliabilityTests(unittest.TestCase):
         self.assertEqual(state["reason"], "rate_limit_exhausted")
         self.assertFalse(state["reset_estimated"])
 
+    def test_groq_production_429_with_billing_url_is_tpm_rate_limit(self):
+        message = (
+            "Error code: 429 - {'error': {'message': 'Rate limit reached for model "
+            "openai/gpt-oss-120b on tokens per minute (TPM): Limit 8000, Used 7497, "
+            "Requested 1941. Please try again in 10.785s. Visit "
+            "https://console.groq.com/settings/billing to learn more.', "
+            "'type': 'tokens', 'code': 'rate_limit_exceeded'}}"
+        )
+        error = RuntimeError(message)
+        error.status_code = 429
+
+        self.assertEqual(ai._error_category(error), "tpm_rate_limit")
+        self.assertAlmostEqual(ai._rate_limit_cooldown_seconds(error), 10.785)
+
+        with patch.object(ai.time, "monotonic", return_value=100.0):
+            ai._record_provider_result("Groq", False, ai._error_category(error), error)
+            cooldown_until = ai._CIRCUITS["Groq"][1]
+            self.assertFalse(ai._circuit_available("Groq"))
+        self.assertAlmostEqual(cooldown_until, 110.785)
+        with patch.object(ai.time, "monotonic", return_value=110.786):
+            self.assertTrue(ai._circuit_available("Groq"))
+        self.assertEqual(ai.get_provider_availability()["Groq"]["reason"], "rate_limit_exhausted")
+
+    def test_http_402_billing_restriction_remains_permanently_quarantined(self):
+        error = RuntimeError("Billing configuration required; restore API billing to continue.")
+        error.status_code = 402
+
+        self.assertEqual(ai._error_category(error), "billing")
+        ai._record_provider_result("Groq", False, ai._error_category(error), error)
+        self.assertFalse(ai._circuit_available("Groq"))
+        self.assertEqual(
+            ai.get_provider_availability()["Groq"]["reason"],
+            "billing_configuration_required",
+        )
+
     def test_oversized_groq_prompt_is_rejected_before_provider_call(self):
         calls = []
         groq = self.provider("Groq", lambda *_: calls.append(1) or "should not run")
