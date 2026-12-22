@@ -1,0 +1,16 @@
+fastapi>=0.115
+uvicorn>=0.30
+python-dotenv
+httpx
+google-genai>=1.0
+groq>=0.11
+pypdf
+reportlab
+
+python-multipart>=0.0.9
+PyJWT[crypto]>=2.9
+
+supabase>=2.0
+
+langgraph>=0.2
+langchain-mistralai>=1.2.0,<2.0
