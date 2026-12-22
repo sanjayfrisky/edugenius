@@ -48,8 +48,7 @@ export default function SettingsView({
   onLogout,
   isLoggingOut = false,
 }: SettingsViewProps) {
-  const apiUrl =
-    process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "Not configured";
 
   const { showToast } = useToast();
   const [displayName, setDisplayName] = useState(user?.fullName ?? "");

@@ -11,8 +11,14 @@ import {
   UploadPdfResponse,
 } from "@/types/study-pack";
 
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "");
+
+function getApiBaseUrl(): string {
+  if (!API_BASE_URL) {
+    throw new Error("NEXT_PUBLIC_API_URL is not configured for the frontend.");
+  }
+  return API_BASE_URL;
+}
 
 const SAFE_PROVIDER_UNAVAILABLE_MESSAGE =
   "AI providers are temporarily unavailable. Your uploaded document is safe. Please try again when a provider becomes available.";
