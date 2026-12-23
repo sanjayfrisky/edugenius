@@ -404,12 +404,31 @@ def _error_category(error):
             message = f"{message} {str(response.text).casefold()}"
         except Exception:
             pass
+    # HTTP status is authoritative here: provider error text can include
+    # billing links even when the actual failure is a temporary rate limit.
+    if status == 402:
+        return "billing"
     daily_quota = (
         re.search(r"per[ _-]?day|daily|requests?\s*/\s*day|requests?\s+per\s+day|rpd", message)
         or re.search(r"generate_requests_per_day|requestsperday|quota.*exhausted.*day", message)
     )
     if daily_quota:
         return "daily_quota"
+    if status == 429:
+        if "concurrent" in message or "parallel" in message or "too many simultaneous" in message:
+            return "concurrency_limit"
+        if (
+            "tokens per minute" in message
+            or "tokens_per_minute" in message
+            or "tpm" in message
+            or "token limit" in message
+            or '"type": "tokens"' in message
+            or "'type': 'tokens'" in message
+        ):
+            return "tpm_rate_limit"
+        if "requests per minute" in message or "requests_per_minute" in message or "rpm" in message:
+            return "rpm_rate_limit"
+        return "rate_limit"
     if isinstance(error, ProviderOutputTruncatedError):
         return "truncated_output"
     if isinstance(error, PromptBudgetExceededError):
@@ -418,7 +437,7 @@ def _error_category(error):
         return "missing_dependency"
     if status == 404 or "model_not_found" in message or "model not found" in message or "model does not exist" in message:
         return "model_unavailable"
-    if status in {402} or "billing_no_api_budget" in message or "insufficient credits" in message or "billing" in message:
+    if "billing_no_api_budget" in message or "insufficient credits" in message or "billing" in message:
         return "billing"
     if "insufficient_quota" in message or "account quota" in message or "key limit" in message or "spending limit" in message:
         return "account_quota"
