@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -49,12 +49,112 @@ export default function SettingsView({
   isLoggingOut = false,
 }: SettingsViewProps) {
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || "Not configured";
+  const driveApiUrl = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "");
 
   const { showToast } = useToast();
   const [displayName, setDisplayName] = useState(user?.fullName ?? "");
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileStatus, setProfileStatus] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [driveConnected, setDriveConnected] = useState<boolean | null>(null);
+  const [driveBusy, setDriveBusy] = useState(false);
+  const [driveMessage, setDriveMessage] = useState<string | null>(null);
+
+  const getDriveSessionToken = useCallback(async () => {
+    const supabase = createClient();
+    const { data, error } = await supabase.auth.getSession();
+    if (error || !data.session?.access_token) {
+      throw new Error("Sign in again to manage Google Drive.");
+    }
+    return data.session.access_token;
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadStatus = async () => {
+      if (!driveApiUrl) {
+        setDriveConnected(false);
+        setDriveMessage("The backend address is not configured.");
+        return;
+      }
+      try {
+        const token = await getDriveSessionToken();
+        const response = await fetch(`${driveApiUrl}/api/google-drive/status`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!response.ok) throw new Error("Could not load Google Drive status.");
+        const data = (await response.json()) as { connected: boolean };
+        if (active) setDriveConnected(data.connected);
+      } catch (error) {
+        if (!active) return;
+        setDriveConnected(false);
+        setDriveMessage(
+          error instanceof Error ? error.message : "Could not load Google Drive status."
+        );
+      }
+    };
+    void loadStatus();
+    return () => {
+      active = false;
+    };
+  }, [driveApiUrl, getDriveSessionToken]);
+
+  const handleConnectDrive = async () => {
+    setDriveBusy(true);
+    setDriveMessage(null);
+    try {
+      if (!driveApiUrl) throw new Error("The backend address is not configured.");
+      const token = await getDriveSessionToken();
+      const response = await fetch(`${driveApiUrl}/api/google-drive/connect`, {
+        method: "POST",
+        credentials: "include",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await response.json()) as {
+        authorization_url?: string;
+        detail?: string;
+      };
+      if (!response.ok || !data.authorization_url) {
+        throw new Error(data.detail ?? "Could not start Google Drive connection.");
+      }
+      window.location.assign(data.authorization_url);
+    } catch (error) {
+      setDriveMessage(
+        error instanceof Error ? error.message : "Could not connect Google Drive."
+      );
+      setDriveBusy(false);
+    }
+  };
+
+  const handleDisconnectDrive = async () => {
+    setDriveBusy(true);
+    setDriveMessage(null);
+    try {
+      if (!driveApiUrl) throw new Error("The backend address is not configured.");
+      const token = await getDriveSessionToken();
+      const response = await fetch(`${driveApiUrl}/api/google-drive/disconnect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await response.json()) as {
+        google_revocation_confirmed?: boolean;
+        detail?: string;
+      };
+      if (!response.ok) throw new Error(data.detail ?? "Could not disconnect Google Drive.");
+      setDriveConnected(false);
+      setDriveMessage(
+        data.google_revocation_confirmed
+          ? "Google Drive disconnected."
+          : "Google Drive disconnected here. Google could not confirm remote revocation."
+      );
+    } catch (error) {
+      setDriveMessage(
+        error instanceof Error ? error.message : "Could not disconnect Google Drive."
+      );
+    } finally {
+      setDriveBusy(false);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -255,9 +355,37 @@ export default function SettingsView({
               </div>
             </div>
 
-            <div className="mt-4 rounded-xl border border-line bg-main p-3.5 text-xs text-muted">
-              No third-party plugins are connected yet. Visit the Plugins &amp;
-              Integrations hub to inspect available connectors.
+            <div className="mt-4 rounded-xl border border-line bg-main p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-ink">Google Drive</p>
+                  <p className="mt-1 text-xs text-muted">
+                    Connect your own Drive account for read access in EduGenius.
+                    Google OAuth tokens stay on the backend.
+                  </p>
+                </div>
+                <span className="rounded-full bg-secondary px-2.5 py-1 text-xs font-medium text-muted">
+                  {driveConnected === null
+                    ? "Checking..."
+                    : driveConnected
+                      ? "Connected"
+                      : "Not connected"}
+                </span>
+              </div>
+              {driveMessage && (
+                <p className="mt-3 text-xs text-muted" role="status">
+                  {driveMessage}
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={driveBusy || driveConnected === null}
+                onClick={driveConnected ? handleDisconnectDrive : handleConnectDrive}
+                className="mt-3 inline-flex items-center gap-2 rounded-xl border border-line bg-card px-3.5 py-2 text-xs font-semibold text-ink transition hover:bg-secondary disabled:opacity-50"
+              >
+                {driveBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {driveConnected ? "Disconnect Google Drive" : "Connect Google Drive"}
+              </button>
             </div>
           </div>
 
