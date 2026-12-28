@@ -84,12 +84,15 @@ def test_encrypt_and_decrypt_google_tokens() -> None:
     assert decrypt_google_token(encrypted, settings) == "access-secret"
 
 
-def test_invalid_and_missing_encryption_configuration_fail_closed() -> None:
+def test_invalid_and_missing_encryption_configuration_fail_closed(caplog) -> None:
     settings = configured_settings()
     with pytest.raises(GoogleTokenEncryptionError, match="configuration is invalid"):
         encrypt_google_token("access-secret", replace(settings, google_token_encryption_key="bad"))
+    assert "reason=invalid_format" in caplog.text
+    assert "bad" not in caplog.text
     with pytest.raises(GoogleTokenEncryptionError, match="not configured"):
         encrypt_google_token("access-secret", replace(settings, google_token_encryption_key=""))
+    assert "reason=missing" in caplog.text
 
 
 def test_unreadable_ciphertext_fails_without_exposing_plaintext() -> None:
@@ -173,6 +176,56 @@ def test_oauth_callback_deletes_state_cookie_with_supported_options() -> None:
     assert "HttpOnly" in set_cookie
     assert "Secure" in set_cookie
     assert "SameSite=none" in set_cookie
+
+
+def test_oauth_callback_logs_token_storage_failure_stage(caplog) -> None:
+    from starlette.requests import Request
+
+    from backend.routes.google_drive import google_drive_oauth_callback
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/google-drive/callback",
+            "headers": [],
+            "query_string": b"",
+            "server": ("testserver", 80),
+            "scheme": "http",
+        }
+    )
+    settings = SimpleNamespace(cors_origins=("https://web.example.test",))
+    with (
+        patch("backend.routes.google_drive.get_settings", return_value=settings),
+        patch(
+            "backend.routes.google_drive.validate_signed_state",
+            return_value={
+                "user_id": str(uuid4()),
+                "frontend_origin": "https://web.example.test",
+            },
+        ),
+        patch(
+            "backend.routes.google_drive.oauth_configuration",
+            return_value=("client-id", "client-secret", "https://api.example.test/api/google-drive/callback"),
+        ),
+        patch(
+            "backend.routes.google_drive.exchange_authorization_code",
+            return_value={"access_token": "test-access", "expires_in": 3600},
+        ),
+        patch(
+            "backend.routes.google_drive.store_oauth_tokens",
+            side_effect=GoogleTokenEncryptionError("safe test failure"),
+        ),
+    ):
+        response = asyncio.run(
+            google_drive_oauth_callback(request, code="test-code", state="signed-state")
+        )
+
+    assert "operation=token_encryption_and_storage" in caplog.text
+    assert "GoogleTokenEncryptionError" in caplog.text
+    assert "test-access" not in caplog.text
+    assert "test-code" not in caplog.text
+    assert "drive=error" in response.headers["location"]
 
 
 def test_oauth_configuration_rejects_wrong_callback_path() -> None:
