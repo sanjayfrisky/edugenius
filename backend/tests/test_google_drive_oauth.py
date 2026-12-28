@@ -130,6 +130,51 @@ def test_google_authorization_uses_offline_drive_scopes_and_exact_callback() -> 
     assert oauth_configuration(settings)[2] == settings.google_drive_redirect_uri
 
 
+def test_oauth_callback_deletes_state_cookie_with_supported_options() -> None:
+    from starlette.requests import Request
+
+    from backend.routes.google_drive import google_drive_oauth_callback
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/google-drive/callback",
+            "headers": [],
+            "query_string": b"",
+            "server": ("testserver", 80),
+            "scheme": "http",
+        }
+    )
+    settings = SimpleNamespace(cors_origins=("https://web.example.test",))
+    with (
+        patch("backend.routes.google_drive.get_settings", return_value=settings),
+        patch(
+            "backend.routes.google_drive.validate_signed_state",
+            return_value={
+                "user_id": str(uuid4()),
+                "frontend_origin": "https://web.example.test",
+            },
+        ),
+        patch(
+            "backend.routes.google_drive.oauth_configuration",
+            return_value=("client-id", "client-secret", "https://api.example.test/api/google-drive/callback"),
+        ),
+    ):
+        response = asyncio.run(
+            google_drive_oauth_callback(
+                request, state="signed-state", error="access_denied"
+            )
+        )
+
+    set_cookie = response.headers["set-cookie"]
+    assert "Max-Age=0" in set_cookie
+    assert "Path=/api/google-drive" in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "Secure" in set_cookie
+    assert "SameSite=none" in set_cookie
+
+
 def test_oauth_configuration_rejects_wrong_callback_path() -> None:
     settings = replace(
         configured_settings(),

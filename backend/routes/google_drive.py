@@ -97,7 +97,9 @@ async def google_drive_oauth_callback(
     redirect_url = f"{frontend_origin}/dashboard?{urlencode({'drive': result})}"
     response = RedirectResponse(redirect_url, status_code=status.HTTP_303_SEE_OTHER)
     _, _, redirect_uri = oauth_configuration()
-    response.delete_cookie(_STATE_COOKIE, **_cookie_options(redirect_uri))
+    cookie_options = _cookie_options(redirect_uri)
+    cookie_options.pop("max_age")
+    response.delete_cookie(_STATE_COOKIE, **cookie_options)
     return response
 
 
