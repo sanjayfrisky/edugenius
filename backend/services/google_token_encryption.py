@@ -5,10 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 
 from cryptography.fernet import Fernet, InvalidToken
 
 from backend.core.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class GoogleTokenEncryptionError(RuntimeError):
@@ -18,6 +21,7 @@ class GoogleTokenEncryptionError(RuntimeError):
 def _key_bytes(settings: Settings | None = None) -> bytes:
     configured = (settings or get_settings()).google_token_encryption_key
     if not configured:
+        logger.error("Google token encryption key validation failed (reason=missing)")
         raise GoogleTokenEncryptionError(
             "Google token encryption is not configured."
         )
@@ -26,6 +30,9 @@ def _key_bytes(settings: Settings | None = None) -> bytes:
         if len(raw_key) != 32:
             raise ValueError("wrong key length")
     except (UnicodeEncodeError, ValueError, TypeError) as exc:
+        logger.error(
+            "Google token encryption key validation failed (reason=invalid_format)"
+        )
         raise GoogleTokenEncryptionError(
             "Google token encryption configuration is invalid."
         ) from exc
@@ -39,6 +46,9 @@ def _fernet(settings: Settings | None = None) -> Fernet:
     try:
         return Fernet(configured.encode("ascii"))
     except (UnicodeEncodeError, ValueError, TypeError) as exc:
+        logger.error(
+            "Google token encryption key validation failed (reason=fernet_rejected)"
+        )
         raise GoogleTokenEncryptionError(
             "Google token encryption configuration is invalid."
         ) from exc
@@ -61,6 +71,7 @@ def decrypt_google_token(ciphertext: str, settings: Settings | None = None) -> s
     try:
         return _fernet(settings).decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except (InvalidToken, UnicodeEncodeError, UnicodeDecodeError, ValueError) as exc:
+        logger.error("Google token decryption failed (operation=decrypt_stored_token)")
         raise GoogleTokenEncryptionError(
             "Stored Google token could not be decrypted."
         ) from exc

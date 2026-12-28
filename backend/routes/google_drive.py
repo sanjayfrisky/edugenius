@@ -82,15 +82,18 @@ async def google_drive_oauth_callback(
         raise HTTPException(status_code=400, detail="OAuth state origin is invalid.")
     result = "error"
     if not error and code:
+        operation = "authorization_code_exchange"
         try:
             token_data = await exchange_authorization_code(code)
+            operation = "token_encryption_and_storage"
             await run_in_threadpool(
                 store_oauth_tokens, state_data["user_id"], token_data
             )
             result = "connected"
         except Exception as exc:
             logger.warning(
-                "Google Drive OAuth callback failed (error_type=%s)",
+                "Google Drive OAuth callback failed (operation=%s error_type=%s)",
+                operation,
                 type(exc).__name__,
             )
             result = "error"
