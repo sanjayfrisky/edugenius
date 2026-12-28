@@ -46,9 +46,9 @@ class GoogleReauthorizationRequired(RuntimeError):
 def oauth_configuration(settings: Settings | None = None) -> tuple[str, str, str]:
     """Return validated client settings without revealing their values."""
     current = settings or get_settings()
-    client_id = current.google_oauth_client_id
-    client_secret = current.google_oauth_client_secret
-    redirect_uri = current.google_oauth_redirect_uri
+    client_id = current.google_drive_client_id
+    client_secret = current.google_drive_client_secret
+    redirect_uri = current.google_drive_redirect_uri
     if not client_id or not client_secret or not redirect_uri:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

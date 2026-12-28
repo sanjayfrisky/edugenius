@@ -35,9 +35,9 @@ def configured_settings() -> object:
     return replace(
         get_settings(),
         google_token_encryption_key=Fernet.generate_key().decode("ascii"),
-        google_oauth_client_id="client-id-test",
-        google_oauth_client_secret="client-secret-test",
-        google_oauth_redirect_uri="https://api.example.test/api/google-drive/callback",
+        google_drive_client_id="drive-client-id-test",
+        google_drive_client_secret="drive-client-secret-test",
+        google_drive_redirect_uri="https://api.example.test/api/google-drive/callback",
     )
 
 
@@ -47,6 +47,34 @@ def encrypted_connection(settings: object, expires_at: datetime) -> dict[str, st
         "encrypted_refresh_token": encrypt_google_token("refresh-old", settings),
         "access_token_expires_at": expires_at.isoformat(),
     }
+
+
+def test_google_drive_settings_are_separate_from_legacy_google_oauth(monkeypatch) -> None:
+    from backend.core import config
+
+    values = {
+        "GOOGLE_DRIVE_CLIENT_ID": "drive-client-id-test",
+        "GOOGLE_DRIVE_CLIENT_SECRET": "drive-client-secret-test",
+        "GOOGLE_DRIVE_REDIRECT_URI": "https://drive.example.test/api/google-drive/callback",
+        "GOOGLE_OAUTH_CLIENT_ID": "legacy-client-id-test",
+        "GOOGLE_OAUTH_CLIENT_SECRET": "legacy-client-secret-test",
+        "GOOGLE_OAUTH_REDIRECT_URI": "https://legacy.example.test/callback",
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+    config.get_settings.cache_clear()
+    try:
+        settings = config.get_settings()
+    finally:
+        config.get_settings.cache_clear()
+
+    assert settings.google_drive_client_id == values["GOOGLE_DRIVE_CLIENT_ID"]
+    assert settings.google_drive_client_secret == values["GOOGLE_DRIVE_CLIENT_SECRET"]
+    assert settings.google_drive_redirect_uri == values["GOOGLE_DRIVE_REDIRECT_URI"]
+    assert settings.google_oauth_client_id == values["GOOGLE_OAUTH_CLIENT_ID"]
+    assert settings.google_oauth_client_secret == values["GOOGLE_OAUTH_CLIENT_SECRET"]
+    assert settings.google_oauth_redirect_uri == values["GOOGLE_OAUTH_REDIRECT_URI"]
 
 
 def test_encrypt_and_decrypt_google_tokens() -> None:
@@ -95,17 +123,17 @@ def test_google_authorization_uses_offline_drive_scopes_and_exact_callback() -> 
     settings = configured_settings()
     url = build_authorization_url("signed-state", settings)
     params = parse_qs(urlparse(url).query)
-    assert params["redirect_uri"] == [settings.google_oauth_redirect_uri]
+    assert params["redirect_uri"] == [settings.google_drive_redirect_uri]
     assert params["access_type"] == ["offline"]
     assert params["state"] == ["signed-state"]
     assert params["scope"] == [" ".join(GOOGLE_SCOPES)]
-    assert oauth_configuration(settings)[2] == settings.google_oauth_redirect_uri
+    assert oauth_configuration(settings)[2] == settings.google_drive_redirect_uri
 
 
 def test_oauth_configuration_rejects_wrong_callback_path() -> None:
     settings = replace(
         configured_settings(),
-        google_oauth_redirect_uri="https://api.example.test/wrong-path",
+        google_drive_redirect_uri="https://api.example.test/wrong-path",
     )
     with pytest.raises(HTTPException, match="callback must use HTTPS"):
         oauth_configuration(settings)

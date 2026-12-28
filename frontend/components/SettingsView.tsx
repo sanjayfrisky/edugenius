@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -18,6 +18,11 @@ import {
 import ThemePreferences from "@/components/ThemePreferences";
 import NotificationPreferences from "@/components/NotificationPreferences";
 import { useToast } from "@/components/ToastProvider";
+import {
+  connectGoogleDriveApi,
+  disconnectGoogleDriveApi,
+  getGoogleDriveStatusApi,
+} from "@/lib/api";
 import { createClient } from "@/lib/supabase/client";
 import { Conversation, HealthResponse } from "@/types/study-pack";
 
@@ -49,7 +54,6 @@ export default function SettingsView({
   isLoggingOut = false,
 }: SettingsViewProps) {
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || "Not configured";
-  const driveApiUrl = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "");
 
   const { showToast } = useToast();
   const [displayName, setDisplayName] = useState(user?.fullName ?? "");
@@ -60,30 +64,11 @@ export default function SettingsView({
   const [driveBusy, setDriveBusy] = useState(false);
   const [driveMessage, setDriveMessage] = useState<string | null>(null);
 
-  const getDriveSessionToken = useCallback(async () => {
-    const supabase = createClient();
-    const { data, error } = await supabase.auth.getSession();
-    if (error || !data.session?.access_token) {
-      throw new Error("Sign in again to manage Google Drive.");
-    }
-    return data.session.access_token;
-  }, []);
-
   useEffect(() => {
     let active = true;
     const loadStatus = async () => {
-      if (!driveApiUrl) {
-        setDriveConnected(false);
-        setDriveMessage("The backend address is not configured.");
-        return;
-      }
       try {
-        const token = await getDriveSessionToken();
-        const response = await fetch(`${driveApiUrl}/api/google-drive/status`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!response.ok) throw new Error("Could not load Google Drive status.");
-        const data = (await response.json()) as { connected: boolean };
+        const data = await getGoogleDriveStatusApi();
         if (active) setDriveConnected(data.connected);
       } catch (error) {
         if (!active) return;
@@ -97,31 +82,18 @@ export default function SettingsView({
     return () => {
       active = false;
     };
-  }, [driveApiUrl, getDriveSessionToken]);
+  }, []);
 
   const handleConnectDrive = async () => {
     setDriveBusy(true);
     setDriveMessage(null);
     try {
-      if (!driveApiUrl) throw new Error("The backend address is not configured.");
-      const token = await getDriveSessionToken();
-      const response = await fetch(`${driveApiUrl}/api/google-drive/connect`, {
-        method: "POST",
-        credentials: "include",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = (await response.json()) as {
-        authorization_url?: string;
-        detail?: string;
-      };
-      if (!response.ok || !data.authorization_url) {
-        throw new Error(data.detail ?? "Could not start Google Drive connection.");
-      }
+      const data = await connectGoogleDriveApi();
       window.location.assign(data.authorization_url);
     } catch (error) {
-      setDriveMessage(
-        error instanceof Error ? error.message : "Could not connect Google Drive."
-      );
+      const msg = error instanceof Error ? error.message : "Could not connect Google Drive.";
+      setDriveMessage(msg);
+      showToast(msg, "error");
       setDriveBusy(false);
     }
   };
@@ -130,27 +102,17 @@ export default function SettingsView({
     setDriveBusy(true);
     setDriveMessage(null);
     try {
-      if (!driveApiUrl) throw new Error("The backend address is not configured.");
-      const token = await getDriveSessionToken();
-      const response = await fetch(`${driveApiUrl}/api/google-drive/disconnect`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = (await response.json()) as {
-        google_revocation_confirmed?: boolean;
-        detail?: string;
-      };
-      if (!response.ok) throw new Error(data.detail ?? "Could not disconnect Google Drive.");
+      const data = await disconnectGoogleDriveApi();
       setDriveConnected(false);
-      setDriveMessage(
-        data.google_revocation_confirmed
-          ? "Google Drive disconnected."
-          : "Google Drive disconnected here. Google could not confirm remote revocation."
-      );
+      const msg = data.google_revocation_confirmed
+        ? "Google Drive disconnected."
+        : "Google Drive disconnected here. Google could not confirm remote revocation.";
+      setDriveMessage(msg);
+      showToast(msg, "success");
     } catch (error) {
-      setDriveMessage(
-        error instanceof Error ? error.message : "Could not disconnect Google Drive."
-      );
+      const msg = error instanceof Error ? error.message : "Could not disconnect Google Drive.";
+      setDriveMessage(msg);
+      showToast(msg, "error");
     } finally {
       setDriveBusy(false);
     }
@@ -369,7 +331,7 @@ export default function SettingsView({
                     ? "Checking..."
                     : driveConnected
                       ? "Connected"
-                      : "Not connected"}
+                      : "Disconnected"}
                 </span>
               </div>
               {driveMessage && (

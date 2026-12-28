@@ -59,6 +59,9 @@ class Settings:
     openrouter_api_key: str = ""
     openrouter_model: str = "nvidia/nemotron-3-super-120b-a12b:free"
     mistral_api_key: str = ""
+    google_drive_client_id: str = ""
+    google_drive_client_secret: str = ""
+    google_drive_redirect_uri: str = ""
     google_oauth_client_id: str = ""
     google_oauth_client_secret: str = ""
     google_oauth_redirect_uri: str = ""
@@ -96,11 +99,11 @@ def get_settings() -> Settings:
     google_token_encryption_key = _first_env(
         "GOOGLE_TOKEN_ENCRYPTION_KEY"
     )
-    google_oauth_redirect_uri = _first_env("GOOGLE_OAUTH_REDIRECT_URI")
-    if not google_oauth_redirect_uri:
+    google_drive_redirect_uri = _first_env("GOOGLE_DRIVE_REDIRECT_URI")
+    if not google_drive_redirect_uri:
         render_external_url = _normalize_url(_first_env("RENDER_EXTERNAL_URL"))
         if render_external_url:
-            google_oauth_redirect_uri = (
+            google_drive_redirect_uri = (
                 f"{render_external_url}/api/google-drive/callback"
             )
 
@@ -126,9 +129,12 @@ def get_settings() -> Settings:
             default="nvidia/nemotron-3-super-120b-a12b:free",
         ),
         mistral_api_key=_first_env("MISTRAL_API_KEY"),
+        google_drive_client_id=_first_env("GOOGLE_DRIVE_CLIENT_ID"),
+        google_drive_client_secret=_first_env("GOOGLE_DRIVE_CLIENT_SECRET"),
+        google_drive_redirect_uri=google_drive_redirect_uri,
         google_oauth_client_id=_first_env("GOOGLE_OAUTH_CLIENT_ID"),
         google_oauth_client_secret=_first_env("GOOGLE_OAUTH_CLIENT_SECRET"),
-        google_oauth_redirect_uri=google_oauth_redirect_uri,
+        google_oauth_redirect_uri=_first_env("GOOGLE_OAUTH_REDIRECT_URI"),
         langsmith_tracing=(
             langsmith_flag in {"1", "true", "yes", "on"} and bool(langsmith_key)
         ),
