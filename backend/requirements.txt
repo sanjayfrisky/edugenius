@@ -9,6 +9,8 @@ reportlab
 
 python-multipart>=0.0.9
 PyJWT[crypto]>=2.9
+cryptography>=42
+mcp>=1.9,<2
 
 supabase>=2.0
 

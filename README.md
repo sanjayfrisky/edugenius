@@ -114,11 +114,22 @@ The backend loads values from the project-root `.env` and `frontend/.env.local`.
 | `OPENROUTER_BASE_URL` | Optional | Overrides the OpenRouter-compatible API base URL. |
 | `CORS_ORIGINS` | Optional | Comma-separated extra frontend origins allowed by the backend; local Next.js origins are included by default. |
 | `SUPABASE_JWT_AUDIENCE` | Optional | JWT audience expected by backend authentication; defaults to `authenticated`. |
+| `SUPABASE_SECRET_KEY` | Required for Google Drive storage | Backend-only Supabase key used by the private Google connection RPCs. Never add it to frontend variables. |
+| `GOOGLE_TOKEN_ENCRYPTION_KEY` | Required for Google Drive OAuth | Backend-only Fernet key used to encrypt access and refresh tokens before storage. |
+| `GOOGLE_OAUTH_CLIENT_ID` | Required for Google Drive OAuth | OAuth client ID created for the Google Drive MCP AI agent. |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | Required for Google Drive OAuth | OAuth client secret. Keep it on the backend only. |
+| `GOOGLE_OAUTH_REDIRECT_URI` | Optional on Render | Exact callback URL. Defaults to `RENDER_EXTERNAL_URL` plus `/api/google-drive/callback` when Render provides that value. |
 | `LANGSMITH_TRACING` | Optional | Enables LangSmith tracing when set to `true` and an API key is configured. Defaults to disabled. |
 | `LANGSMITH_API_KEY` | Optional | Authenticates the backend with LangSmith when tracing is enabled. Keep it server-side. |
 | `LANGSMITH_PROJECT` | Optional | LangSmith project name for traces; defaults to `edugenius-ai`. |
 
 Additional tuning variables are optional. Examples include `AI_PROVIDER_MAX_CONCURRENCY`, `AI_PROVIDER_MAX_ATTEMPTS`, provider-specific queue and HTTP timeout settings, `GROQ_TPM_BUDGET`, `AI_REQUEST_DEADLINE_SECONDS`, `SUMMARY_CHUNK_TOKEN_BUDGET`, and `EMBEDDING_MAX_CONCURRENCY`. They tune throughput, retries, request duration, chunk sizing, and parallel embedding work; defaults are provided in the code.
+
+### Google Drive MCP setup
+
+Google Drive uses the remote MCP endpoint `https://drivemcp.googleapis.com/mcp/v1self` over Streamable HTTP. This backend limits calls to read-only Drive tools. The Google Cloud OAuth consent screen needs the `drive.readonly` and `drive.file` scopes, and the OAuth client must have **Use this client for an AI-powered agent** selected. Set the callback URL to the exact Render service URL followed by `/api/google-drive/callback`. The OAuth client must remain uncreated until that deployed URL is known.
+
+The connection table migration is `supabase/migrations/011_google_drive_connections.sql`. Apply it through the normal Supabase migration process before enabling OAuth. This project code does not execute the migration against production.
 
 ## Tests and checks
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import ChatView from "@/components/ChatView";
 import PluginsView from "@/components/PluginsView";
 import DashboardWorkspace from "@/components/DashboardWorkspace";
@@ -64,15 +64,24 @@ function deriveConversationTitle(text: string): string {
 
 export default function DashboardClient({ user }: DashboardClientProps) {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const activeConversationStorageKey = `edugenius_active_conversation_v1_${user.id}`;
 
   // Navigation & layout state
-  const [activeSection, setActiveSection] = useState<TopNavSection>("chat");
+  const [activeSection, setActiveSection] = useState<TopNavSection>(() =>
+    searchParams.get("drive") ? "settings" : "chat"
+  );
   const [dashboardTab, setDashboardTab] =
     useState<DashboardSubTab>("overview");
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  const driveCallbackResult = searchParams.get("drive");
+
+  useEffect(() => {
+    if (driveCallbackResult) router.replace("/dashboard");
+  }, [driveCallbackResult, router]);
 
   const {
     sessions,

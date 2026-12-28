@@ -446,3 +446,53 @@ export function exportShortAnswersTxt(studyPack: StudyPack): Promise<void> {
     "edugenius_short_answers.txt"
   );
 }
+
+export async function getGoogleDriveStatusApi(): Promise<{
+  connected: boolean;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(`${getApiBaseUrl()}/api/google-drive/status`, {
+    headers: authHeaders,
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return response.json();
+}
+
+export async function connectGoogleDriveApi(): Promise<{
+  authorization_url: string;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(`${getApiBaseUrl()}/api/google-drive/connect`, {
+    method: "POST",
+    credentials: "include",
+    headers: authHeaders,
+  });
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  const data = (await response.json()) as { authorization_url?: string };
+  if (!data.authorization_url) {
+    throw new Error("Could not start Google Drive connection.");
+  }
+  return { authorization_url: data.authorization_url };
+}
+
+export async function disconnectGoogleDriveApi(): Promise<{
+  connected: boolean;
+  google_revocation_confirmed?: boolean;
+}> {
+  const authHeaders = await getAuthHeaders();
+  const response = await fetch(
+    `${getApiBaseUrl()}/api/google-drive/disconnect`,
+    {
+      method: "POST",
+      headers: authHeaders,
+    }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorMessage(response));
+  }
+  return response.json();
+}
